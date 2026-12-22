@@ -127,6 +127,10 @@ Since shards don't fill up perfectly evenly, evictions will occur before the ent
 Each shard capacity is equal to the total cache size / number of shards (256). Eviction is random, not TTL based.
 Entries with 0 TTL will remain in the cache until randomly evicted when the shard reaches capacity.
 
+Responses to queries with an ECS option are cached per network, as described in RFC 7871 section 7.3. All the networks of a
+name and type count as one entry, and at most 1024 of them are stored: when the limit is reached the expired ones are removed,
+and at least half of the space is freed.
+
 ## Metrics
 
 If monitoring is enabled (via the *prometheus* plugin) then the following metrics are exported:

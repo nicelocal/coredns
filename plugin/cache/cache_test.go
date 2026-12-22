@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"fmt"
+	"net"
 	"testing"
 	"time"
 
@@ -14,7 +15,6 @@ import (
 	"github.com/coredns/coredns/plugin/test"
 	"github.com/coredns/coredns/request"
 
-	"github.com/infobloxopen/go-trees/iptree"
 	"github.com/miekg/dns"
 )
 
@@ -536,11 +536,11 @@ func TestCacheInsertion(t *testing.T) {
 			state := request.Request{W: &test.ResponseWriter{}, Req: m}
 
 			mt, _ := response.Typify(m, utc)
-			valid, k := key(state.Name(), &zeroSubnet, m, mt, state.Do(), state.Req.CheckingDisabled)
+			valid, k := key(state.Name(), &noSubnetClass, m, mt, state.Do(), state.Req.CheckingDisabled)
 
 			if valid {
 				// Insert cache entry
-				crr.set(m, k, mt, &zeroSubnet, c.pttl)
+				crr.set(m, k, mt, noClientSubnet.place(m), c.pttl)
 			}
 
 			// Attempt to retrieve cache entry
@@ -1160,15 +1160,7 @@ func TestNegativeStaleMaskingPositiveCache(t *testing.T) {
 	// Confirm that prefetch removes the negative cache item.
 	waitFor := 3
 	for i := 1; i <= waitFor; i++ {
-		// The per-subnet tree of the key remains, it must only be empty.
-		denials := 0
-		c.ncache.Walk(func(trees map[uint64]*iptree.Tree, k uint64) bool {
-			for range trees[k].Enumerate() {
-				denials++
-			}
-			return true
-		})
-		if denials != 0 {
+		if c.ncache.Len() != 0 {
 			if i == waitFor {
 				t.Errorf("Test 2 NOERROR from Backend: item still exists in negative cache")
 			}
@@ -1358,8 +1350,8 @@ func TestCacheWildcardMetadata(t *testing.T) {
 	if c.pcache.Len() != 1 {
 		t.Errorf("Msg should have been cached")
 	}
-	_, k := key(qname, &zeroSubnet, w.Msg, response.NoError, state.Do(), state.Req.CheckingDisabled)
-	i, ok := lookup(c.pcache, k, zeroSubnet.IP)
+	_, k := key(qname, &noSubnetClass, w.Msg, response.NoError, state.Do(), state.Req.CheckingDisabled)
+	i, ok := lookup(c.pcache, k, noClientSubnet.subnet)
 	if !ok {
 		t.Fatal("Msg should have been cached")
 	}
@@ -1518,11 +1510,11 @@ func TestCacheSeparation(t *testing.T) {
 			state := request.Request{W: &test.ResponseWriter{}, Req: m}
 
 			mt, _ := response.Typify(m, utc)
-			valid, k := key(state.Name(), &zeroSubnet, m, mt, state.Do(), state.Req.CheckingDisabled)
+			valid, k := key(state.Name(), &noSubnetClass, m, mt, state.Do(), state.Req.CheckingDisabled)
 
 			if valid {
 				// Insert cache entry
-				crr.set(m, k, mt, &zeroSubnet, c.pttl)
+				crr.set(m, k, mt, noClientSubnet.place(m), c.pttl)
 			}
 
 			// Attempt to retrieve cache entry
@@ -1573,8 +1565,8 @@ func TestServfailDoesNotShadowPositiveCache(t *testing.T) {
 	posMsg.Response = true
 	posMsg.Answer = []dns.RR{test.A("example.org. 120 IN A 127.0.0.53")}
 	posItem := newItem(posMsg, now.Add(-30*time.Second), 120*time.Second)
-	k := hash("example.org.", dns.TypeA, dns.ClassINET, false, false, &zeroSubnet)
-	c.pcache.Add(k, iptree.NewTree().InsertNet(&zeroSubnet, posItem))
+	k := hash("example.org.", dns.TypeA, dns.ClassINET, false, false, &noSubnetClass)
+	c.pcache.Add(k, (*subnetTree)(nil).insert([]*net.IPNet{noClientSubnet.subnet}, posItem))
 
 	// Manually insert a SERVFAIL entry in ncache (stored just now, TTL 5s).
 	failMsg := new(dns.Msg)
@@ -1583,7 +1575,7 @@ func TestServfailDoesNotShadowPositiveCache(t *testing.T) {
 	failMsg.Rcode = dns.RcodeServerFailure
 	failMsg.Ns = []dns.RR{test.SOA("example.org. 5 IN SOA sns.dns.icann.org. noc.dns.icann.org. 2016082540 7200 3600 1209600 3600")}
 	failItem := newItem(failMsg, now, 5*time.Second)
-	c.ncache.Add(k, iptree.NewTree().InsertNet(&zeroSubnet, failItem))
+	c.ncache.Add(k, (*subnetTree)(nil).insert([]*net.IPNet{noClientSubnet.subnet}, failItem))
 
 	// Lookup should prefer the positive entry over the SERVFAIL.
 	req := new(dns.Msg)
@@ -1608,17 +1600,17 @@ func TestPreferPositiveCachePolicy(t *testing.T) {
 	req := new(dns.Msg)
 	req.SetQuestion("example.org.", dns.TypeA)
 	state := request.Request{W: &test.ResponseWriter{}, Req: req}
-	k := hash(state.Name(), state.QType(), state.QClass(), state.Do(), state.Req.CheckingDisabled, &zeroSubnet)
+	k := hash(state.Name(), state.QType(), state.QClass(), state.Do(), state.Req.CheckingDisabled, &noSubnetClass)
 
 	positive := new(dns.Msg)
 	positive.SetReply(req)
 	positive.Answer = []dns.RR{test.A("example.org. 60 IN A 192.0.2.1")}
-	c.pcache.Add(k, iptree.NewTree().InsertNet(&zeroSubnet, newItem(positive, now.Add(-2*time.Minute), time.Minute)))
+	c.pcache.Add(k, (*subnetTree)(nil).insert([]*net.IPNet{noClientSubnet.subnet}, newItem(positive, now.Add(-2*time.Minute), time.Minute)))
 
 	negative := new(dns.Msg)
 	negative.SetRcode(req, dns.RcodeNameError)
 	negative.Ns = []dns.RR{test.SOA("example.org. 300 IN SOA ns.example.org. hostmaster.example.org. 1 7200 3600 1209600 300")}
-	c.ncache.Add(k, iptree.NewTree().InsertNet(&zeroSubnet, newItem(negative, now, 5*time.Minute)))
+	c.ncache.Add(k, (*subnetTree)(nil).insert([]*net.IPNet{noClientSubnet.subnet}, newItem(negative, now, 5*time.Minute)))
 
 	if got := c.getIfNotStale(now, state, noClientSubnet, "test"); got == nil || got.Rcode != dns.RcodeNameError {
 		t.Fatalf("default policy should prefer ncache NXDOMAIN, got %+v", got)
@@ -1639,17 +1631,17 @@ func TestPreferPositiveRejectsNonAnswer(t *testing.T) {
 	req := new(dns.Msg)
 	req.SetQuestion("alias.example.org.", dns.TypeA)
 	state := request.Request{W: &test.ResponseWriter{}, Req: req}
-	k := hash(state.Name(), state.QType(), state.QClass(), state.Do(), state.Req.CheckingDisabled, &zeroSubnet)
+	k := hash(state.Name(), state.QType(), state.QClass(), state.Do(), state.Req.CheckingDisabled, &noSubnetClass)
 
 	incomplete := new(dns.Msg)
 	incomplete.SetReply(req)
 	incomplete.Answer = []dns.RR{test.CNAME("alias.example.org. 60 IN CNAME missing.example.org.")}
-	c.pcache.Add(k, iptree.NewTree().InsertNet(&zeroSubnet, newItem(incomplete, now, time.Minute)))
+	c.pcache.Add(k, (*subnetTree)(nil).insert([]*net.IPNet{noClientSubnet.subnet}, newItem(incomplete, now, time.Minute)))
 
 	negative := new(dns.Msg)
 	negative.SetRcode(req, dns.RcodeNameError)
 	negative.Ns = []dns.RR{test.SOA("example.org. 300 IN SOA ns.example.org. hostmaster.example.org. 1 7200 3600 1209600 300")}
-	c.ncache.Add(k, iptree.NewTree().InsertNet(&zeroSubnet, newItem(negative, now, 5*time.Minute)))
+	c.ncache.Add(k, (*subnetTree)(nil).insert([]*net.IPNet{noClientSubnet.subnet}, newItem(negative, now, 5*time.Minute)))
 
 	if got := c.getIfNotStale(now, state, noClientSubnet, "test"); got == nil || got.Rcode != dns.RcodeNameError {
 		t.Fatalf("non-answer pcache item must not shadow ncache, got %+v", got)
@@ -1797,7 +1789,7 @@ func TestPreferPositiveDoesNotServeLKGOutsideStaleWindow(t *testing.T) {
 	req := new(dns.Msg)
 	req.SetQuestion("cached.org.", dns.TypeA)
 	state := request.Request{W: &test.ResponseWriter{}, Req: req}
-	k := hash(state.Name(), state.QType(), state.QClass(), state.Do(), state.Req.CheckingDisabled, &zeroSubnet)
+	k := hash(state.Name(), state.QType(), state.QClass(), state.Do(), state.Req.CheckingDisabled, &noSubnetClass)
 
 	positive := new(dns.Msg)
 	positive.SetReply(req)
@@ -1808,12 +1800,12 @@ func TestPreferPositiveDoesNotServeLKGOutsideStaleWindow(t *testing.T) {
 	empty.SetReply(req)
 	current := newItem(empty, now, time.Minute)
 	current.lastKnownGood = lastKnownGood
-	c.pcache.Add(k, iptree.NewTree().InsertNet(&zeroSubnet, current))
+	c.pcache.Add(k, (*subnetTree)(nil).insert([]*net.IPNet{noClientSubnet.subnet}, current))
 
 	negative := new(dns.Msg)
 	negative.SetRcode(req, dns.RcodeNameError)
 	negative.Ns = []dns.RR{test.SOA("example.org. 300 IN SOA ns.example.org. hostmaster.example.org. 1 7200 3600 1209600 300")}
-	c.ncache.Add(k, iptree.NewTree().InsertNet(&zeroSubnet, newItem(negative, now, 5*time.Minute)))
+	c.ncache.Add(k, (*subnetTree)(nil).insert([]*net.IPNet{noClientSubnet.subnet}, newItem(negative, now, 5*time.Minute)))
 
 	if got := c.getIfNotStale(now, state, noClientSubnet, "test"); got == nil || got.Rcode != dns.RcodeNameError {
 		t.Fatalf("expected current NXDOMAIN after LKG stale window, got %+v", got)
@@ -2149,7 +2141,7 @@ func TestKeyEmptyQuestion(t *testing.T) {
 	m.Response = true
 	m.Rcode = dns.RcodeSuccess
 
-	if ok, _ := key("example.org.", &zeroSubnet, m, response.NoError, false, false); ok {
+	if ok, _ := key("example.org.", &noSubnetClass, m, response.NoError, false, false); ok {
 		t.Fatal("expected a response with an empty question section to be non-cacheable")
 	}
 }
