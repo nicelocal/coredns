@@ -19,6 +19,10 @@ import (
 // Use ::/0 as wildcard key for queries without ECS (both v4 and v6)
 var zeroSubnet = net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
 
+// zeroSubnet only covers IPv6 networks: iptree keeps IPv4 and IPv6 in separate
+// trees, so answers valid for all networks are also stored for this one.
+var zeroSubnetV4 = net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
+
 // Use 0.0.0.0/0 as wildcard key for private ECS queries (both v4 and v6)
 // (i.e. those were the client explicitly asked via ECS to not pass our IP to upstreams)
 var privateZeroSubnet = net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}

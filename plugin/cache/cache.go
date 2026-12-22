@@ -667,6 +667,10 @@ func (w *ResponseWriter) cacheServerFailure(req *dns.Msg) {
 func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, subnet *net.IPNet, duration time.Duration) {
 	// duration is expected > 0
 	// and key is valid
+	networks := []*net.IPNet{subnet}
+	if subnet == &zeroSubnet && w.ecs != nil {
+		networks = append(networks, &zeroSubnetV4)
+	}
 	switch mt {
 	case response.NoError, response.Delegation:
 		if plugin.Zones(w.pexcept).Contains(m.Question[0].Name) {
@@ -687,7 +691,10 @@ func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, subnet *n
 				i.lastKnownGood = previous.(*item).answeringItem(w.state)
 			}
 		}
-		if w.pcache.Add(key, tree.InsertNet(subnet, i)) {
+		for _, network := range networks {
+			tree = tree.InsertNet(network, i)
+		}
+		if w.pcache.Add(key, tree) {
 			evictions.WithLabelValues(w.server, Success, w.zonesMetricLabel, w.viewMetricLabel).Inc()
 		}
 		w.lastItem = i
@@ -696,9 +703,10 @@ func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, subnet *n
 		// actually answers the question.
 		if (!w.preferPositive && w.prefetch) || (w.preferPositive && i.answering) {
 			if denials, ok := w.ncache.Get(key); ok {
-				if denials, ok = denials.DeleteByNet(subnet); ok {
-					w.ncache.Add(key, denials)
+				for _, network := range networks {
+					denials, _ = denials.DeleteByNet(network)
 				}
+				w.ncache.Add(key, denials)
 			}
 		}
 
@@ -715,7 +723,10 @@ func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, subnet *n
 		if w.wildcardFunc != nil {
 			i.wildcard = w.wildcardFunc()
 		}
-		if w.ncache.Add(key, tree.InsertNet(subnet, i)) {
+		for _, network := range networks {
+			tree = tree.InsertNet(network, i)
+		}
+		if w.ncache.Add(key, tree) {
 			evictions.WithLabelValues(w.server, Denial, w.zonesMetricLabel, w.viewMetricLabel).Inc()
 		}
 		w.lastItem = i
