@@ -691,3 +691,32 @@ func TestCacheECSLongestPrefix(t *testing.T) {
 		}
 	}
 }
+
+// newTree returns a tree containing i for queries without ECS.
+func newTree(i *item) *subnetTree {
+	return (*subnetTree)(nil).insert([]*net.IPNet{&zeroSubnet}, i, time.Now(), 0)
+}
+
+// A single name must not use an unlimited amount of memory.
+func TestCacheECSLimit(t *testing.T) {
+	c, u := New(), &ecsUpstream{scope: 24}
+	c.Next = u
+	for i := range 3 * maxSubnets {
+		cidr := fmt.Sprintf("10.%d.%d.0/24", i/256, i%256)
+		c.ServeDNS(context.TODO(), dnstest.NewRecorder(&test.ResponseWriter{}), ecsQueryNet(cidr))
+		calls := u.calls
+		c.ServeDNS(context.TODO(), dnstest.NewRecorder(&test.ResponseWriter{}), ecsQueryNet(cidr))
+		if u.calls != calls {
+			t.Fatalf("%s was not cached", cidr)
+		}
+	}
+	k := noClientSubnet.keys("example.org.", dns.TypeA, dns.ClassINET, false, false)[0]
+	tree, _ := c.pcache.Get(k)
+	stored := 0
+	for range tree.tree.Enumerate() {
+		stored++
+	}
+	if stored > maxSubnets {
+		t.Errorf("%d networks stored, want at most %d", stored, maxSubnets)
+	}
+}

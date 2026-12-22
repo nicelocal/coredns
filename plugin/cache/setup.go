@@ -12,8 +12,6 @@ import (
 	"github.com/coredns/coredns/plugin"
 	"github.com/coredns/coredns/plugin/pkg/cache"
 	clog "github.com/coredns/coredns/plugin/pkg/log"
-
-	"github.com/infobloxopen/go-trees/iptree"
 )
 
 var log = clog.NewWithPlugin("cache")
@@ -349,8 +347,8 @@ func cacheParse(c *caddy.Controller) (*Cache, error) {
 
 		ca.Zones = origins
 		ca.zonesMetricLabel = strings.Join(origins, ",")
-		ca.pcache = cache.New[*iptree.Tree](ca.pcap)
-		ca.ncache = cache.New[*iptree.Tree](ca.ncap)
+		ca.pcache = cache.New[*subnetTree](ca.pcap)
+		ca.ncache = cache.New[*subnetTree](ca.ncap)
 	}
 
 	return ca, nil
