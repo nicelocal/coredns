@@ -127,16 +127,8 @@ func (f *Forward) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg
 		}
 	}
 
-	ecsKey := -1
-	o := r.IsEdns0()
-	if o != nil {
-		for k, s := range o.Option {
-			if _, ok := s.(*dns.EDNS0_SUBNET); ok {
-				ecsKey = k
-				break
-			}
-		}
-	}
+	ecs := clientSubnet(r)
+	ecsRefused := false
 
 	fails := 0
 	failoverAttempts := 0
@@ -224,10 +216,11 @@ func (f *Forward) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg
 				}
 
 				// Retry without ECS option in case of REFUSED as per RFC 7871
-				if ecsKey != -1 && ret.Rcode == dns.RcodeRefused {
-					o.Option[ecsKey] = o.Option[len(o.Option)-1]
-					o.Option = o.Option[:len(o.Option)-1]
-					ecsKey = -1
+				if ecs != nil && !ecsRefused && ret.Rcode == dns.RcodeRefused {
+					// Do not modify r, the next plugins need the option.
+					state.Req = r.Copy()
+					setClientSubnet(state.Req, nil)
+					ecsRefused = true
 					continue
 				}
 			}
@@ -308,6 +301,14 @@ func (f *Forward) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg
 			}
 		}
 
+		if ecsRefused {
+			// Other networks may not be refused: without an ECS option this response
+			// would be valid for all of them, limit it to the network of the query.
+			response := *ecs
+			response.SourceScope = response.SourceNetmask
+			setClientSubnet(ret, &response)
+		}
+
 		w.WriteMsg(ret)
 		return 0, nil
 	}
@@ -317,6 +318,36 @@ func (f *Forward) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg
 	}
 
 	return dns.RcodeServerFailure, ErrNoHealthy
+}
+
+// clientSubnet returns the ECS option of m, nil if there is none.
+func clientSubnet(m *dns.Msg) *dns.EDNS0_SUBNET {
+	if o := m.IsEdns0(); o != nil {
+		for _, option := range o.Option {
+			if ecs, ok := option.(*dns.EDNS0_SUBNET); ok {
+				return ecs
+			}
+		}
+	}
+	return nil
+}
+
+// setClientSubnet replaces the ECS option of m with ecs, or removes it if ecs is nil.
+func setClientSubnet(m *dns.Msg, ecs *dns.EDNS0_SUBNET) {
+	o := m.IsEdns0()
+	if o == nil {
+		if ecs == nil {
+			return
+		}
+		m.SetEdns0(dns.DefaultMsgSize, false)
+		o = m.IsEdns0()
+	}
+	o.Option = slices.DeleteFunc(o.Option, func(option dns.EDNS0) bool {
+		return option.Option() == dns.EDNS0SUBNET
+	})
+	if ecs != nil {
+		o.Option = append(o.Option, ecs)
+	}
 }
 
 func (f *Forward) match(state request.Request) bool {

@@ -122,3 +122,87 @@ func TestECSCache(t *testing.T) {
 		}
 	}
 }
+
+// TestECSCacheRefused checks that the answer to a query retried without ECS, because
+// the upstream refused the network of the client, is not used for other networks.
+func TestECSCacheRefused(t *testing.T) {
+	for _, rcode := range []int{dns.RcodeSuccess, dns.RcodeNameError, dns.RcodeServerFailure} {
+		t.Run(dns.RcodeToString[rcode], func(t *testing.T) {
+			var mu sync.Mutex
+			queries := 0
+			s := dnstest.NewServer(func(w dns.ResponseWriter, r *dns.Msg) {
+				if r.Question[0].Name != "example.org." {
+					return
+				}
+				mu.Lock()
+				queries++
+				mu.Unlock()
+				m := new(dns.Msg)
+				m.SetReply(r)
+				option := subnetOption(r)
+				switch {
+				case option == nil: // the retry
+					m.Rcode = rcode
+					if rcode == dns.RcodeSuccess {
+						m.Answer = []dns.RR{test.A("example.org. 300 IN A 192.0.2.55")}
+					} else {
+						m.Ns = []dns.RR{test.SOA("example.org. 300 IN SOA ns.example.org. h.example.org. 1 7200 3600 1209600 300")}
+					}
+				case option.Address.Equal(net.IPv4(198, 51, 100, 0)):
+					m.Rcode = dns.RcodeRefused
+				default:
+					m.Answer = []dns.RR{test.A("example.org. 300 IN A 192.0.2.22")}
+				}
+				if option != nil {
+					reply := *option
+					reply.SourceScope = reply.SourceNetmask
+					m.SetEdns0(4096, false)
+					m.IsEdns0().Option = []dns.EDNS0{&reply}
+				}
+				w.WriteMsg(m)
+			})
+			defer s.Close()
+
+			i, udp, _, err := CoreDNSServerAndPorts(".:0 {\nbind 127.0.0.1\ncache\nforward . " + s.Addr + "\n}")
+			if err != nil {
+				t.Fatalf("Could not get CoreDNS serving instance: %s", err)
+			}
+			defer i.Stop()
+
+			refused, accepted := net.IPv4(198, 51, 100, 0).To4(), net.IPv4(203, 0, 113, 0).To4()
+			for k, address := range []net.IP{refused, accepted, refused, accepted} {
+				q := new(dns.Msg)
+				q.SetQuestion("example.org.", dns.TypeA)
+				q.SetEdns0(1232, false)
+				q.IsEdns0().Option = []dns.EDNS0{&dns.EDNS0_SUBNET{
+					Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 24, Address: address,
+				}}
+				r, err := dns.Exchange(q, udp)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantRcode, want := dns.RcodeSuccess, "192.0.2.22"
+				if address.Equal(refused) {
+					wantRcode, want = rcode, "192.0.2.55"
+				}
+				if r.Rcode != wantRcode {
+					t.Errorf("query %d: got %s, want %s", k, dns.RcodeToString[r.Rcode], dns.RcodeToString[wantRcode])
+				} else if rcode := r.Rcode; rcode == dns.RcodeSuccess {
+					if len(r.Answer) != 1 || r.Answer[0].(*dns.A).A.String() != want {
+						t.Errorf("query %d: got %v, want %s", k, r.Answer, want)
+					}
+				}
+				if option := subnetOption(r); option == nil || option.SourceScope != 24 || !option.Address.Equal(address) {
+					t.Errorf("query %d: got ECS option %v, want %s/24/24", k, option, address)
+				}
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			// Refused, retried, accepted: the last two queries are answered from the cache.
+			if queries != 3 {
+				t.Errorf("upstream got %d queries, want 3", queries)
+			}
+		})
+	}
+}
