@@ -618,3 +618,76 @@ func TestCacheECSVerifyStale(t *testing.T) {
 		}
 	}
 }
+
+// Only unexpired items count for the longest prefix match: an expired one for a
+// network must not hide an answer valid for a larger one.
+func TestCacheECSExpiredPrefix(t *testing.T) {
+	for _, preferPositive := range []bool{false, true} {
+		for _, staleUpTo := range []time.Duration{0, 24 * time.Hour} {
+			for _, rcode := range []int{dns.RcodeSuccess, dns.RcodeNameError} {
+				c, u := New(), &ecsUpstream{scope: 24, rcode: rcode}
+				c.staleUpTo, c.verifyStale, c.preferPositive = staleUpTo, true, preferPositive
+				now := time.Now()
+				c.now = func() time.Time { return now }
+				c.Next = u
+				for i := range 4 {
+					c.ServeDNS(context.TODO(), dnstest.NewRecorder(&test.ResponseWriter{}), ecsQueryNet("10.0.1.0/24"))
+					if i == 0 {
+						now = now.Add(time.Hour)
+						u.scope = 0
+					}
+				}
+				if u.calls != 2 {
+					t.Errorf("preferPositive=%t, staleUpTo=%s, %s: expected 2 upstream calls, got %d", preferPositive, staleUpTo, dns.RcodeToString[rcode], u.calls)
+				}
+			}
+		}
+	}
+}
+
+// A cached failure is only valid for one network, once expired it must not hide a denial for all of them.
+func TestCacheECSExpiredFailure(t *testing.T) {
+	c, u := New(), &ecsUpstream{scope: 0, rcode: dns.RcodeNameError}
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	c.Next = plugin.HandlerFunc(func(context.Context, dns.ResponseWriter, *dns.Msg) (int, error) {
+		return dns.RcodeServerFailure, errors.New("upstream timeout")
+	})
+	c.ServeDNS(context.TODO(), dnstest.NewRecorder(&test.ResponseWriter{}), ecsQueryNet("10.0.1.0/24"))
+	now = now.Add(time.Minute)
+	c.Next = u
+	for range 3 {
+		c.ServeDNS(context.TODO(), dnstest.NewRecorder(&test.ResponseWriter{}), ecsQueryNet("10.0.1.0/24"))
+	}
+	if u.calls != 1 {
+		t.Errorf("expected 1 upstream call, got %d", u.calls)
+	}
+}
+
+// The longest prefix match applies to positive and negative answers together.
+func TestCacheECSLongestPrefix(t *testing.T) {
+	for _, tc := range []struct{ tailored, general int }{
+		{dns.RcodeSuccess, dns.RcodeNameError},
+		{dns.RcodeNameError, dns.RcodeSuccess},
+	} {
+		c, u := New(), &ecsUpstream{}
+		c.Next = u
+		for i, q := range []struct {
+			cidr         string
+			scope, rcode int
+			want         int
+		}{
+			{"10.0.1.0/24", 24, tc.tailored, tc.tailored},
+			{"10.0.2.0/24", 0, tc.general, tc.general},
+			{"10.0.1.0/24", 0, dns.RcodeRefused, tc.tailored},
+			{"10.0.3.0/24", 0, dns.RcodeRefused, tc.general},
+		} {
+			u.scope, u.rcode = q.scope, q.rcode
+			rec := dnstest.NewRecorder(&test.ResponseWriter{})
+			c.ServeDNS(context.TODO(), rec, ecsQueryNet(q.cidr))
+			if rec.Msg == nil || rec.Msg.Rcode != q.want {
+				t.Errorf("tailored %s, query %d: got %v, want %s", dns.RcodeToString[tc.tailored], i, rec.Msg, dns.RcodeToString[q.want])
+			}
+		}
+	}
+}

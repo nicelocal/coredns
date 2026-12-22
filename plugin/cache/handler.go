@@ -428,19 +428,32 @@ func lookup(c *cache.Cache[*iptree.Tree], k uint64, subnet *net.IPNet) (*item, b
 	return i.(*item), true
 }
 
-// lookupUsable returns the first item stored under keys that can be served for
-// state, preferring the ones that are not stale.
-func (c *Cache) lookupUsable(items *cache.Cache[*iptree.Tree], keys [2]uint64, now time.Time, state request.Request, subnet *net.IPNet) *item {
+// lookupUsable returns the item stored under keys with the longest network covering
+// subnet that is not expired, or a stale one if there is none. pick returns the item
+// to use for a stored one, or nil.
+func (c *Cache) lookupUsable(items *cache.Cache[*iptree.Tree], keys [2]uint64, now time.Time, subnet *net.IPNet, pick func(*item) *item) *item {
 	var stale *item
 	for _, k := range keys {
-		if i, ok := lookup(items, k, subnet); ok && i.matches(state) {
-			ttl := i.ttl(now)
-			if ttl > 0 {
-				return i
+		for network := subnet; ; {
+			stored, ok := lookup(items, k, network)
+			if !ok {
+				break
 			}
-			if stale == nil && c.staleUpTo > 0 && -ttl < int(c.staleUpTo.Seconds()) {
-				stale = i
+			if i := pick(stored); i != nil {
+				ttl := i.ttl(now)
+				if ttl > 0 {
+					return i
+				}
+				if stale == nil && c.staleUpTo > 0 && -ttl < int(c.staleUpTo.Seconds()) {
+					stale = i
+				}
 			}
+			if stored.prefix == 0 {
+				break
+			}
+			// Expired: it must not hide the items of larger networks.
+			mask := net.CIDRMask(int(stored.prefix)-1, len(network.IP)*8)
+			network = &net.IPNet{IP: network.IP.Mask(mask), Mask: mask}
 		}
 	}
 	return stale
@@ -448,26 +461,26 @@ func (c *Cache) lookupUsable(items *cache.Cache[*iptree.Tree], keys [2]uint64, n
 
 func (c *Cache) getKeysIfNotStale(keys [2]uint64, now time.Time, state request.Request, subnet *net.IPNet, server string) *item {
 	if c.preferPositive && c.staleUpTo > 0 {
-		for _, k := range keys {
-			if i, ok := lookup(c.pcache, k, subnet); ok {
-				i = i.answeringItem(state)
-				if i != nil {
-					ttl := i.ttl(now)
-					if ttl > 0 || -ttl < int(c.staleUpTo.Seconds()) {
-						cacheHits.WithLabelValues(server, Success, c.zonesMetricLabel, c.viewMetricLabel).Inc()
-						return i
-					}
-				}
-			}
+		answering := func(i *item) *item { return i.answeringItem(state) }
+		if i := c.lookupUsable(c.pcache, keys, now, subnet, answering); i != nil {
+			cacheHits.WithLabelValues(server, Success, c.zonesMetricLabel, c.viewMetricLabel).Inc()
+			return i
 		}
 	}
 
-	if i := c.lookupUsable(c.ncache, keys, now, state, subnet); i != nil {
+	matching := func(i *item) *item {
+		if i.matches(state) {
+			return i
+		}
+		return nil
+	}
+	if i := c.lookupUsable(c.ncache, keys, now, subnet, matching); i != nil {
 		// SERVFAIL is transient; prefer a valid positive cache entry if one
 		// exists, so a cached SERVFAIL does not shadow a previously good answer.
-		// Also prefer a fresh one to a stale denial, which may cover a larger network.
-		if i.Rcode == dns.RcodeServerFailure || i.ttl(now) <= 0 {
-			if p := c.lookupUsable(c.pcache, keys, now, state, subnet); p != nil && (i.Rcode == dns.RcodeServerFailure || p.ttl(now) > 0) {
+		// Also prefer a fresh one if the denial is stale or covers a larger network,
+		// see RFC 7871 section 7.3.2.
+		if p := c.lookupUsable(c.pcache, keys, now, subnet, matching); p != nil {
+			if i.Rcode == dns.RcodeServerFailure || (p.ttl(now) > 0 && (i.ttl(now) <= 0 || p.prefix > i.prefix)) {
 				cacheHits.WithLabelValues(server, Success, c.zonesMetricLabel, c.viewMetricLabel).Inc()
 				return p
 			}
@@ -475,7 +488,7 @@ func (c *Cache) getKeysIfNotStale(keys [2]uint64, now time.Time, state request.R
 		cacheHits.WithLabelValues(server, Denial, c.zonesMetricLabel, c.viewMetricLabel).Inc()
 		return i
 	}
-	if i := c.lookupUsable(c.pcache, keys, now, state, subnet); i != nil {
+	if i := c.lookupUsable(c.pcache, keys, now, subnet, matching); i != nil {
 		cacheHits.WithLabelValues(server, Success, c.zonesMetricLabel, c.viewMetricLabel).Inc()
 		return i
 	}
