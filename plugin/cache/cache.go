@@ -447,6 +447,7 @@ func (w *ResponseWriter) WriteMsg(res *dns.Msg) error {
 
 	o := res.IsEdns0()
 	subnet := w.subnet
+	exactMatch := &zeroSubnet // class of the answer: valid for all covered queries by default.
 	hadEcs := false
 	if o != nil {
 		for _, s := range o.Option {
@@ -579,7 +580,7 @@ func (w *ResponseWriter) WriteMsg(res *dns.Msg) error {
 					// **exact matches only**, do NOT cache for 10.0.0.0/24 or 10.0.1.0/24 even if it falls inside of 10.0.0.0/8
 					//
 					if w.exactMatch != &zeroSubnet {
-						subnet = w.exactMatch
+						exactMatch = w.exactMatch
 					}
 				}
 
@@ -595,11 +596,18 @@ func (w *ResponseWriter) WriteMsg(res *dns.Msg) error {
 		subnet = &zeroSubnet
 	}
 
+	// Answers to queries without ECS, or with a SOURCE PREFIX-LENGTH of 0, may be
+	// tailored to our own address: only use them for the same kind of queries.
+	if w.ecs == nil || w.ecs.SourceNetmask == 0 {
+		subnet = w.subnet
+		exactMatch = w.exactMatch
+	}
+
 	res = res.Copy()
 	mt := cacheResponseType(res, w.now().UTC())
 
 	// key returns empty string for anything we don't want to cache.
-	hasKey, key := key(w.state.Name(), w.exactMatch, res, mt, w.do, w.cd)
+	hasKey, key := key(w.state.Name(), exactMatch, res, mt, w.do, w.cd)
 
 	var duration time.Duration
 	switch mt {
@@ -687,8 +695,12 @@ func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, subnet *n
 			i.wildcard = w.wildcardFunc()
 		}
 		if w.preferPositive && !i.answering {
-			if previous, ok := tree.GetByNet(subnet); ok {
-				i.lastKnownGood = previous.(*item).answeringItem(w.state)
+			// Only retain an answer valid for all the queries this item will be used for.
+			shared := w.keys(w.state.Name(), w.state.QType(), w.state.QClass(), w.do, w.cd)[0]
+			for _, k := range []uint64{shared, key} {
+				if previous, ok := lookup(w.pcache, k, subnet); ok && i.lastKnownGood == nil {
+					i.lastKnownGood = previous.answeringItem(w.state)
+				}
 			}
 		}
 		for _, network := range networks {
@@ -702,11 +714,19 @@ func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, subnet *n
 		// prefer_positive policy, only remove the denial when this response
 		// actually answers the question.
 		if (!w.preferPositive && w.prefetch) || (w.preferPositive && i.answering) {
-			if denials, ok := w.ncache.Get(key); ok {
-				for _, network := range networks {
-					denials, _ = denials.DeleteByNet(network)
+			keys := []uint64{key}
+			if w.ecs != nil && w.ecs.SourceNetmask != 0 {
+				// The denial may have had another SCOPE PREFIX-LENGTH.
+				all := w.keys(w.state.Name(), w.state.QType(), w.state.QClass(), w.do, w.cd)
+				keys = all[:]
+			}
+			for _, k := range keys {
+				if denials, ok := w.ncache.Get(k); ok {
+					for _, network := range networks {
+						denials, _ = denials.DeleteByNet(network)
+					}
+					w.ncache.Add(k, denials)
 				}
-				w.ncache.Add(key, denials)
 			}
 		}
 

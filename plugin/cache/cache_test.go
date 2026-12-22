@@ -1358,8 +1358,8 @@ func TestCacheWildcardMetadata(t *testing.T) {
 	if c.pcache.Len() != 1 {
 		t.Errorf("Msg should have been cached")
 	}
-	_, k := key(qname, &zeroSubnet, w.Msg, response.NoError, state.Do(), state.Req.CheckingDisabled)
-	i, ok := lookup(c.pcache, k, zeroSubnet.IP)
+	_, k := key(qname, &noSubnet, w.Msg, response.NoError, state.Do(), state.Req.CheckingDisabled)
+	i, ok := lookup(c.pcache, k, &zeroSubnet)
 	if !ok {
 		t.Fatal("Msg should have been cached")
 	}

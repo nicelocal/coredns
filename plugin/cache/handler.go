@@ -27,6 +27,10 @@ var zeroSubnetV4 = net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
 // (i.e. those were the client explicitly asked via ECS to not pass our IP to upstreams)
 var privateZeroSubnet = net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
 
+// Class (see clientSubnet.exactMatch) of answers to queries without ECS: they may be
+// tailored to our own address, so they are only valid for other queries without ECS.
+var noSubnet = net.IPNet{}
+
 // clientSubnet holds the ECS (RFC 7871) state of a query.
 type clientSubnet struct {
 	subnet     *net.IPNet        // network used for cache lookups.
@@ -35,16 +39,16 @@ type clientSubnet struct {
 }
 
 // noClientSubnet is the state of a query without an ECS option.
-var noClientSubnet = clientSubnet{subnet: &zeroSubnet, exactMatch: &zeroSubnet}
+var noClientSubnet = clientSubnet{subnet: &zeroSubnet, exactMatch: &noSubnet}
 
 // parseClientSubnet extracts the ECS state from req, limiting the prefix length
 // of its ECS option to the maximum cacheable one.
 func (c *Cache) parseClientSubnet(req *dns.Msg) clientSubnet {
 	subnet := &zeroSubnet
+	exactMatch := &noSubnet
 	o := req.IsEdns0()
 	var ecs *dns.EDNS0_SUBNET
 	var ok bool
-	exactMatch := &zeroSubnet
 	if o != nil {
 		for _, s := range o.Option {
 			if ecs, ok = s.(*dns.EDNS0_SUBNET); ok {
@@ -68,6 +72,7 @@ func (c *Cache) parseClientSubnet(req *dns.Msg) clientSubnet {
 				}
 
 				var mask net.IPMask
+				exactMatch = &zeroSubnet
 				if ecs.Family == 1 {
 					// If SOURCE PREFIX-LENGTH is shorter than the configured maximum and
 					// SCOPE PREFIX-LENGTH is longer than SOURCE PREFIX-LENGTH, store SOURCE
@@ -81,13 +86,13 @@ func (c *Cache) parseClientSubnet(req *dns.Msg) clientSubnet {
 					// **exact matches only**, do NOT cache for 10.0.0.0/24 or 10.0.1.0/24 even if it falls inside of 10.0.0.0/8
 					//
 					if ecs.SourceNetmask < c.mask_v4_size {
-						exactMatch = &net.IPNet{IP: ecs.Address, Mask: net.CIDRMask(int(ecs.SourceNetmask), 32)}
+						exactMatch = &net.IPNet{IP: ecs.Address.Mask(net.CIDRMask(int(ecs.SourceNetmask), 32)), Mask: net.CIDRMask(int(ecs.SourceNetmask), 32)}
 					}
 					ecs.SourceNetmask = min(ecs.SourceNetmask, c.mask_v4_size)
 					mask = net.CIDRMask(int(ecs.SourceNetmask), 32)
 				} else {
 					if ecs.SourceNetmask < c.mask_v6_size {
-						exactMatch = &net.IPNet{IP: ecs.Address, Mask: net.CIDRMask(int(ecs.SourceNetmask), 128)}
+						exactMatch = &net.IPNet{IP: ecs.Address.Mask(net.CIDRMask(int(ecs.SourceNetmask), 128)), Mask: net.CIDRMask(int(ecs.SourceNetmask), 128)}
 					}
 					ecs.SourceNetmask = min(ecs.SourceNetmask, c.mask_v6_size)
 					mask = net.CIDRMask(int(ecs.SourceNetmask), 128)
@@ -95,6 +100,7 @@ func (c *Cache) parseClientSubnet(req *dns.Msg) clientSubnet {
 				ecs.Address = ecs.Address.Mask(mask)
 				if ecs.SourceNetmask == 0 {
 					subnet = &privateZeroSubnet
+					exactMatch = &privateZeroSubnet
 				} else {
 					subnet = &net.IPNet{IP: ecs.Address, Mask: mask}
 				}
@@ -344,88 +350,101 @@ func (c *Cache) Name() string { return "cache" }
 func (c *Cache) getIfNotStale(now time.Time, state request.Request, cs clientSubnet, server string) *item {
 	cacheRequests.WithLabelValues(server, c.zonesMetricLabel, c.viewMetricLabel).Inc()
 
-	k := hash(state.Name(), state.QType(), state.QClass(), state.Do(), state.Req.CheckingDisabled, &zeroSubnet)
-	if i := c.getKeyIfNotStale(k, now, state, cs.subnet.IP, server); i != nil {
-		return i
-	}
 	// RFC 7871 section 7.3.2: if no covering entry is found and SOURCE
 	// PREFIX-LENGTH is shorter than the configured maximum length allowed for
 	// the cache, repeat the cache lookup for an entry that exactly matches
 	// SOURCE PREFIX-LENGTH.
-	if cs.exactMatch != &zeroSubnet {
-		k = hash(state.Name(), state.QType(), state.QClass(), state.Do(), state.Req.CheckingDisabled, cs.exactMatch)
-		if i := c.getKeyIfNotStale(k, now, state, cs.subnet.IP, server); i != nil {
-			return i
-		}
+	keys := cs.keys(state.Name(), state.QType(), state.QClass(), state.Do(), state.Req.CheckingDisabled)
+	if i := c.getKeysIfNotStale(keys, now, state, cs.subnet, server); i != nil {
+		return i
 	}
 
 	cacheMisses.WithLabelValues(server, c.zonesMetricLabel, c.viewMetricLabel).Inc()
 	return nil
 }
 
-// lookup returns the item stored under k whose network is the longest match for ip.
-func lookup(c *cache.Cache[*iptree.Tree], k uint64, ip net.IP) (*item, bool) {
+// keys returns the cache keys which may contain an item for a query with this state.
+func (cs clientSubnet) keys(qname string, qtype, qclass uint16, do, cd bool) [2]uint64 {
+	return [2]uint64{
+		hash(qname, qtype, qclass, do, cd, &zeroSubnet),
+		hash(qname, qtype, qclass, do, cd, cs.exactMatch),
+	}
+}
+
+// lookup returns the item stored under k whose network is the longest match for subnet.
+func lookup(c *cache.Cache[*iptree.Tree], k uint64, subnet *net.IPNet) (*item, bool) {
 	tree, ok := c.Get(k)
 	if !ok {
 		return nil, false
 	}
-	i, ok := tree.GetByIP(ip)
+	i, ok := tree.GetByNet(subnet)
 	if !ok {
 		return nil, false
 	}
 	return i.(*item), true
 }
 
-func (c *Cache) getKeyIfNotStale(k uint64, now time.Time, state request.Request, ip net.IP, server string) *item {
+// lookupUsable returns the first item stored under keys that can be served for
+// state, preferring the ones that are not stale.
+func (c *Cache) lookupUsable(items *cache.Cache[*iptree.Tree], keys [2]uint64, now time.Time, state request.Request, subnet *net.IPNet) *item {
+	var stale *item
+	for _, k := range keys {
+		if i, ok := lookup(items, k, subnet); ok && i.matches(state) {
+			ttl := i.ttl(now)
+			if ttl > 0 {
+				return i
+			}
+			if stale == nil && c.staleUpTo > 0 && -ttl < int(c.staleUpTo.Seconds()) {
+				stale = i
+			}
+		}
+	}
+	return stale
+}
+
+func (c *Cache) getKeysIfNotStale(keys [2]uint64, now time.Time, state request.Request, subnet *net.IPNet, server string) *item {
 	if c.preferPositive && c.staleUpTo > 0 {
-		if i, ok := lookup(c.pcache, k, ip); ok {
-			i = i.answeringItem(state)
-			if i != nil {
-				ttl := i.ttl(now)
-				if ttl > 0 || -ttl < int(c.staleUpTo.Seconds()) {
-					cacheHits.WithLabelValues(server, Success, c.zonesMetricLabel, c.viewMetricLabel).Inc()
-					return i
+		for _, k := range keys {
+			if i, ok := lookup(c.pcache, k, subnet); ok {
+				i = i.answeringItem(state)
+				if i != nil {
+					ttl := i.ttl(now)
+					if ttl > 0 || -ttl < int(c.staleUpTo.Seconds()) {
+						cacheHits.WithLabelValues(server, Success, c.zonesMetricLabel, c.viewMetricLabel).Inc()
+						return i
+					}
 				}
 			}
 		}
 	}
 
-	if i, ok := lookup(c.ncache, k, ip); ok {
-		ttl := i.ttl(now)
-		if i.matches(state) && (ttl > 0 || (c.staleUpTo > 0 && -ttl < int(c.staleUpTo.Seconds()))) {
-			// SERVFAIL is transient; prefer a valid positive cache entry if one
-			// exists, so a cached SERVFAIL does not shadow a previously good answer.
-			if i.Rcode == dns.RcodeServerFailure {
-				if p, pok := lookup(c.pcache, k, ip); pok {
-					pttl := p.ttl(now)
-					if p.matches(state) && (pttl > 0 || (c.staleUpTo > 0 && -pttl < int(c.staleUpTo.Seconds()))) {
-						cacheHits.WithLabelValues(server, Success, c.zonesMetricLabel, c.viewMetricLabel).Inc()
-						return p
-					}
-				}
+	if i := c.lookupUsable(c.ncache, keys, now, state, subnet); i != nil {
+		// SERVFAIL is transient; prefer a valid positive cache entry if one
+		// exists, so a cached SERVFAIL does not shadow a previously good answer.
+		// Also prefer a fresh one to a stale denial, which may cover a larger network.
+		if i.Rcode == dns.RcodeServerFailure || i.ttl(now) <= 0 {
+			if p := c.lookupUsable(c.pcache, keys, now, state, subnet); p != nil && (i.Rcode == dns.RcodeServerFailure || p.ttl(now) > 0) {
+				cacheHits.WithLabelValues(server, Success, c.zonesMetricLabel, c.viewMetricLabel).Inc()
+				return p
 			}
-			cacheHits.WithLabelValues(server, Denial, c.zonesMetricLabel, c.viewMetricLabel).Inc()
-			return i
 		}
+		cacheHits.WithLabelValues(server, Denial, c.zonesMetricLabel, c.viewMetricLabel).Inc()
+		return i
 	}
-	if i, ok := lookup(c.pcache, k, ip); ok {
-		ttl := i.ttl(now)
-		if i.matches(state) && (ttl > 0 || (c.staleUpTo > 0 && -ttl < int(c.staleUpTo.Seconds()))) {
-			cacheHits.WithLabelValues(server, Success, c.zonesMetricLabel, c.viewMetricLabel).Inc()
-			return i
-		}
+	if i := c.lookupUsable(c.pcache, keys, now, state, subnet); i != nil {
+		cacheHits.WithLabelValues(server, Success, c.zonesMetricLabel, c.viewMetricLabel).Inc()
+		return i
 	}
 	return nil
 }
 
 // exists unconditionally returns an item if it exists in the cache.
 func (c *Cache) exists(name string, qtype, qclass uint16, do, cd bool, cs clientSubnet) *item {
-	for _, network := range []*net.IPNet{&zeroSubnet, cs.exactMatch} {
-		k := hash(name, qtype, qclass, do, cd, network)
-		if i, ok := lookup(c.ncache, k, cs.subnet.IP); ok {
+	for _, k := range cs.keys(name, qtype, qclass, do, cd) {
+		if i, ok := lookup(c.ncache, k, cs.subnet); ok {
 			return i
 		}
-		if i, ok := lookup(c.pcache, k, cs.subnet.IP); ok {
+		if i, ok := lookup(c.pcache, k, cs.subnet); ok {
 			return i
 		}
 	}
