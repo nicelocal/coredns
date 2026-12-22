@@ -17,7 +17,7 @@ func setup(c *caddy.Controller) error {
 	v4Mask := uint8(24)
 	v6Mask := uint8(56)
 
-	if c.NextBlock() {
+	for c.NextBlock() {
 		maskType := c.Val()
 		if maskType != "mask_v4" && maskType != "mask_v6" {
 			return plugin.Error("ecs", c.ArgErr())
@@ -26,6 +26,9 @@ func setup(c *caddy.Controller) error {
 			return plugin.Error("ecs", c.ArgErr())
 		}
 		val := c.Val()
+		if c.NextArg() {
+			return plugin.Error("ecs", c.ArgErr())
+		}
 		valI, err := strconv.Atoi(val)
 		if err != nil {
 			return plugin.Error("ecs", err)

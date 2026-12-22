@@ -3,6 +3,7 @@ package ecs
 import (
 	"context"
 	"net"
+	"slices"
 
 	"github.com/coredns/coredns/plugin"
 
@@ -32,12 +33,13 @@ func setupEdns0Opt(r *dns.Msg) *dns.OPT {
 // ServeDNS implements the plugin.Handler interface. This method gets called when example is used
 // in a Server.
 func (e *Ecs) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) (int, error) {
-	o := setupEdns0Opt(r)
-
 	// If we already have an ECS option, skip
-	for _, s := range o.Option {
-		if _, ok := s.(*dns.EDNS0_SUBNET); ok {
-			return plugin.NextOrFailure(e.Name(), e.Next, ctx, w, r)
+	clientOpt := r.IsEdns0()
+	if clientOpt != nil {
+		for _, s := range clientOpt.Option {
+			if _, ok := s.(*dns.EDNS0_SUBNET); ok {
+				return plugin.NextOrFailure(e.Name(), e.Next, ctx, w, r)
+			}
 		}
 	}
 
@@ -60,6 +62,9 @@ func (e *Ecs) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) (i
 		return plugin.NextOrFailure(e.Name(), e.Next, ctx, w, r)
 	}
 
+	// Do not modify the query of the client: it is needed to generate its response.
+	r = r.Copy()
+	o := setupEdns0Opt(r)
 	ecs := &dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET}
 	o.Option = append(o.Option, ecs)
 
@@ -74,7 +79,7 @@ func (e *Ecs) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) (i
 	}
 	ecs.SourceScope = 0
 
-	return plugin.NextOrFailure(e.Name(), e.Next, ctx, &ecsWriter{w}, r)
+	return plugin.NextOrFailure(e.Name(), e.Next, ctx, &ecsWriter{ResponseWriter: w, edns: clientOpt != nil}, r)
 }
 
 // Name implements the Handler interface.
@@ -82,24 +87,25 @@ func (e *Ecs) Name() string { return "ecs" }
 
 // ecsWriter removes the ECS option from responses to requests that DID NOT originally include one
 // See https://www.rfc-editor.org/rfc/rfc7871#section-7.2.2
+//
+// It also removes the OPT record if the client did not send one,
+// see https://www.rfc-editor.org/rfc/rfc6891#section-7
 type ecsWriter struct {
 	dns.ResponseWriter
+	edns bool // whether the client sent an OPT record.
 }
 
 // WriteMsg implements the dns.ResponseWriter interface.
 func (w *ecsWriter) WriteMsg(res *dns.Msg) error {
-	// Remove ECS option
-
-	o := res.IsEdns0()
-	if o != nil {
-		for k, s := range o.Option {
-			if _, ok := s.(*dns.EDNS0_SUBNET); ok {
-				o.Option[k] = o.Option[len(o.Option)-1]
-				o.Option = o.Option[:len(o.Option)-1]
-				break
-			}
-		}
+	res = res.Copy()
+	if !w.edns {
+		res.Extra = slices.DeleteFunc(res.Extra, func(rr dns.RR) bool {
+			return rr.Header().Rrtype == dns.TypeOPT
+		})
+	} else if o := res.IsEdns0(); o != nil {
+		o.Option = slices.DeleteFunc(o.Option, func(option dns.EDNS0) bool {
+			return option.Option() == dns.EDNS0SUBNET
+		})
 	}
-
 	return w.ResponseWriter.WriteMsg(res)
 }
