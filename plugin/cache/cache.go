@@ -701,7 +701,7 @@ func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, subnet *n
 		}
 
 		i := newItem(m, w.now(), duration)
-		i.prefix, i.scope = uint8(prefix), scope
+		i.prefix, i.scope = prefix, scope
 		if w.wildcardFunc != nil {
 			i.wildcard = w.wildcardFunc()
 		}
@@ -751,7 +751,7 @@ func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, subnet *n
 			tree = iptree.NewTree()
 		}
 		i := newItem(m, w.now(), duration)
-		i.prefix, i.scope = uint8(prefix), scope
+		i.prefix, i.scope = prefix, scope
 		if w.wildcardFunc != nil {
 			i.wildcard = w.wildcardFunc()
 		}

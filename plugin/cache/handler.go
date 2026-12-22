@@ -452,7 +452,7 @@ func (c *Cache) lookupUsable(items *cache.Cache[*iptree.Tree], keys [2]uint64, n
 				break
 			}
 			// Expired: it must not hide the items of larger networks.
-			mask := net.CIDRMask(int(stored.prefix)-1, len(network.IP)*8)
+			mask := net.CIDRMask(stored.prefix-1, len(network.IP)*8)
 			network = &net.IPNet{IP: network.IP.Mask(mask), Mask: mask}
 		}
 	}
