@@ -2,6 +2,7 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"math"
 	"net"
 	"time"
@@ -31,11 +32,14 @@ var privateZeroSubnet = net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 
 // tailored to our own address, so they are only valid for other queries without ECS.
 var noSubnet = net.IPNet{}
 
+var errSubnetMismatch = errors.New("dropped response with an ECS option not matching the query")
+
 // clientSubnet holds the ECS (RFC 7871) state of a query.
 type clientSubnet struct {
 	subnet     *net.IPNet        // network used for cache lookups.
 	exactMatch *net.IPNet        // network of answers valid only for the same SOURCE PREFIX-LENGTH.
-	ecs        *dns.EDNS0_SUBNET // ECS option of the query, nil if there was none.
+	ecs        *dns.EDNS0_SUBNET // ECS option sent to the next plugin, nil if there was none.
+	client     *dns.EDNS0_SUBNET // ECS option received from the client, nil if there was none.
 }
 
 // noClientSubnet is the state of a query without an ECS option.
@@ -47,7 +51,7 @@ func (c *Cache) parseClientSubnet(req *dns.Msg) clientSubnet {
 	subnet := &zeroSubnet
 	exactMatch := &noSubnet
 	o := req.IsEdns0()
-	var ecs *dns.EDNS0_SUBNET
+	var ecs, client *dns.EDNS0_SUBNET
 	var ok bool
 	if o != nil {
 		for _, s := range o.Option {
@@ -66,8 +70,12 @@ func (c *Cache) parseClientSubnet(req *dns.Msg) clientSubnet {
 				// Resolver using this option MUST prepare it as described in
 				// Section 7.1.1, "Recursive Resolvers".
 
+				received := *ecs
+				client = &received
+				ecs.SourceScope = 0
+
 				// Normalize
-				if temp := ecs.Address.To4(); temp != nil {
+				if temp := ecs.Address.To4(); temp != nil && ecs.Family == 1 {
 					ecs.Address = temp
 				}
 
@@ -104,12 +112,42 @@ func (c *Cache) parseClientSubnet(req *dns.Msg) clientSubnet {
 				} else {
 					subnet = &net.IPNet{IP: ecs.Address, Mask: mask}
 				}
+				// The next plugins may modify the option.
+				sent := *ecs
+				ecs = &sent
 				break
 			}
 		}
 	}
 
-	return clientSubnet{subnet: subnet, exactMatch: exactMatch, ecs: ecs}
+	return clientSubnet{subnet: subnet, exactMatch: exactMatch, ecs: ecs, client: client}
+}
+
+// setResponseOption makes the ECS option of m, a response to the client, match
+// the one sent by the client: it is present only if the client sent one, and its
+// FAMILY, SOURCE PREFIX-LENGTH and ADDRESS are the same (RFC 7871 section 7.2).
+func (cs clientSubnet) setResponseOption(m *dns.Msg, scope uint8) {
+	o := m.IsEdns0()
+	if o == nil {
+		if cs.client == nil {
+			return
+		}
+		m.SetEdns0(dns.DefaultMsgSize, false)
+		o = m.IsEdns0()
+	}
+
+	options := make([]dns.EDNS0, 0, len(o.Option)+1)
+	for _, option := range o.Option {
+		if _, ok := option.(*dns.EDNS0_SUBNET); !ok {
+			options = append(options, option)
+		}
+	}
+	if cs.client != nil {
+		ecs := *cs.client
+		ecs.SourceScope = scope
+		options = append(options, &ecs)
+	}
+	o.Option = options
 }
 
 // ServeDNS implements the plugin.Handler interface.
@@ -139,13 +177,17 @@ func (c *Cache) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) 
 	// in which upstream doesn't support DNSSEC, the two cache items will effectively be the same. Regardless, any
 	// DNSSEC RRs in the response are written to cache with the response.
 
-	cs := c.parseClientSubnet(r)
+	// This also limits the prefix length sent to the next plugin.
+	cs := c.parseClientSubnet(rc)
 	i := c.getIfNotStale(now, state, cs, server)
 	if i == nil {
 		refreshState := authenticatedRefreshState(state)
 		crr := &ResponseWriter{ResponseWriter: w, Cache: c, state: refreshState, server: server, do: do, ad: ad, cd: cd,
 			clientSubnet: cs, nexcept: c.nexcept, pexcept: c.pexcept, wildcardFunc: wildcardFunc(ctx)}
 		ret, err := c.doRefresh(ctx, refreshState, crr)
+		if crr.mismatched && crr.lastResponse == nil {
+			ret, err = dns.RcodeServerFailure, errSubnetMismatch
+		}
 		// The next plugin can fail without writing a response, e.g. forward when
 		// the upstream times out. In that case the failure never reaches
 		// ResponseWriter.WriteMsg, so it is not cached and every client retry
@@ -218,6 +260,7 @@ func (c *Cache) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) 
 	} else {
 		resp = i.toMsg(r, now, do, ad)
 	}
+	cs.setResponseOption(resp, i.scope)
 	w.WriteMsg(resp)
 	return dns.RcodeSuccess, nil
 }
@@ -318,6 +361,7 @@ func (c *Cache) verifyWithTimeout(ctx context.Context, state request.Request, w 
 				now = cw.item.stored
 			}
 			response = cw.item.toMsg(r, now, do, ad)
+			cw.setResponseOption(response, cw.item.scope)
 		}
 		if err := w.WriteMsg(response); err != nil {
 			return true, dns.RcodeServerFailure, err

@@ -540,7 +540,7 @@ func TestCacheInsertion(t *testing.T) {
 
 			if valid {
 				// Insert cache entry
-				crr.set(m, k, mt, &zeroSubnet, c.pttl)
+				crr.set(m, k, mt, &zeroSubnet, 0, c.pttl)
 			}
 
 			// Attempt to retrieve cache entry
@@ -1522,7 +1522,7 @@ func TestCacheSeparation(t *testing.T) {
 
 			if valid {
 				// Insert cache entry
-				crr.set(m, k, mt, &zeroSubnet, c.pttl)
+				crr.set(m, k, mt, &zeroSubnet, 0, c.pttl)
 			}
 
 			// Attempt to retrieve cache entry
