@@ -497,8 +497,9 @@ func (w *ResponseWriter) WriteMsg(res *dns.Msg) error {
 				//
 				// Which also implies that requests with a 0 source prefix may return a non-zero address...
 				//
-				// I choose to be safe, respecting section 11 and dropping all requests with non-matching
-				// source prefix and address, regardless of the mask.
+				// So if the source netmask is 0, source prefix and address are not compared: the
+				// response is only used for other queries with a source netmask of 0 anyway.
+				// Otherwise responses with a non-matching source prefix or address are dropped.
 				if w.ecs.SourceNetmask != 0 && ecs.SourceNetmask != w.ecs.SourceNetmask {
 					return nil
 				}
@@ -686,6 +687,7 @@ func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, subnet *n
 	if subnet == &zeroSubnet && w.ecs != nil {
 		networks = append(networks, &zeroSubnetV4)
 	}
+	prefix, _ := subnet.Mask.Size()
 	switch mt {
 	case response.NoError, response.Delegation:
 		if plugin.Zones(w.pexcept).Contains(m.Question[0].Name) {
@@ -695,7 +697,7 @@ func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, subnet *n
 		tree, _ := w.pcache.Get(key)
 
 		i := newItem(m, w.now(), duration)
-		i.scope = scope
+		i.prefix, i.scope = uint8(prefix), scope
 		if w.wildcardFunc != nil {
 			i.wildcard = w.wildcardFunc()
 		}
@@ -736,7 +738,7 @@ func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, subnet *n
 		}
 		tree, _ := w.ncache.Get(key)
 		i := newItem(m, w.now(), duration)
-		i.scope = scope
+		i.prefix, i.scope = uint8(prefix), scope
 		if w.wildcardFunc != nil {
 			i.wildcard = w.wildcardFunc()
 		}
