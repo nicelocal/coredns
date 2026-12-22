@@ -14,7 +14,6 @@ import (
 	"github.com/coredns/coredns/plugin/test"
 	"github.com/coredns/coredns/request"
 
-	"github.com/infobloxopen/go-trees/iptree"
 	"github.com/miekg/dns"
 )
 
@@ -1162,8 +1161,8 @@ func TestNegativeStaleMaskingPositiveCache(t *testing.T) {
 	for i := 1; i <= waitFor; i++ {
 		// The per-subnet tree of the key remains, it must only be empty.
 		denials := 0
-		c.ncache.Walk(func(trees map[uint64]*iptree.Tree, k uint64) bool {
-			for range trees[k].Enumerate() {
+		c.ncache.Walk(func(trees map[uint64]*subnetTree, k uint64) bool {
+			for range trees[k].tree.Enumerate() {
 				denials++
 			}
 			return true
@@ -1574,7 +1573,7 @@ func TestServfailDoesNotShadowPositiveCache(t *testing.T) {
 	posMsg.Answer = []dns.RR{test.A("example.org. 120 IN A 127.0.0.53")}
 	posItem := newItem(posMsg, now.Add(-30*time.Second), 120*time.Second)
 	k := hash("example.org.", dns.TypeA, dns.ClassINET, false, false, &zeroSubnet)
-	c.pcache.Add(k, iptree.NewTree().InsertNet(&zeroSubnet, posItem))
+	c.pcache.Add(k, newTree(posItem))
 
 	// Manually insert a SERVFAIL entry in ncache (stored just now, TTL 5s).
 	failMsg := new(dns.Msg)
@@ -1583,7 +1582,7 @@ func TestServfailDoesNotShadowPositiveCache(t *testing.T) {
 	failMsg.Rcode = dns.RcodeServerFailure
 	failMsg.Ns = []dns.RR{test.SOA("example.org. 5 IN SOA sns.dns.icann.org. noc.dns.icann.org. 2016082540 7200 3600 1209600 3600")}
 	failItem := newItem(failMsg, now, 5*time.Second)
-	c.ncache.Add(k, iptree.NewTree().InsertNet(&zeroSubnet, failItem))
+	c.ncache.Add(k, newTree(failItem))
 
 	// Lookup should prefer the positive entry over the SERVFAIL.
 	req := new(dns.Msg)
@@ -1613,12 +1612,12 @@ func TestPreferPositiveCachePolicy(t *testing.T) {
 	positive := new(dns.Msg)
 	positive.SetReply(req)
 	positive.Answer = []dns.RR{test.A("example.org. 60 IN A 192.0.2.1")}
-	c.pcache.Add(k, iptree.NewTree().InsertNet(&zeroSubnet, newItem(positive, now.Add(-2*time.Minute), time.Minute)))
+	c.pcache.Add(k, newTree(newItem(positive, now.Add(-2*time.Minute), time.Minute)))
 
 	negative := new(dns.Msg)
 	negative.SetRcode(req, dns.RcodeNameError)
 	negative.Ns = []dns.RR{test.SOA("example.org. 300 IN SOA ns.example.org. hostmaster.example.org. 1 7200 3600 1209600 300")}
-	c.ncache.Add(k, iptree.NewTree().InsertNet(&zeroSubnet, newItem(negative, now, 5*time.Minute)))
+	c.ncache.Add(k, newTree(newItem(negative, now, 5*time.Minute)))
 
 	if got := c.getIfNotStale(now, state, noClientSubnet, "test"); got == nil || got.Rcode != dns.RcodeNameError {
 		t.Fatalf("default policy should prefer ncache NXDOMAIN, got %+v", got)
@@ -1644,12 +1643,12 @@ func TestPreferPositiveRejectsNonAnswer(t *testing.T) {
 	incomplete := new(dns.Msg)
 	incomplete.SetReply(req)
 	incomplete.Answer = []dns.RR{test.CNAME("alias.example.org. 60 IN CNAME missing.example.org.")}
-	c.pcache.Add(k, iptree.NewTree().InsertNet(&zeroSubnet, newItem(incomplete, now, time.Minute)))
+	c.pcache.Add(k, newTree(newItem(incomplete, now, time.Minute)))
 
 	negative := new(dns.Msg)
 	negative.SetRcode(req, dns.RcodeNameError)
 	negative.Ns = []dns.RR{test.SOA("example.org. 300 IN SOA ns.example.org. hostmaster.example.org. 1 7200 3600 1209600 300")}
-	c.ncache.Add(k, iptree.NewTree().InsertNet(&zeroSubnet, newItem(negative, now, 5*time.Minute)))
+	c.ncache.Add(k, newTree(newItem(negative, now, 5*time.Minute)))
 
 	if got := c.getIfNotStale(now, state, noClientSubnet, "test"); got == nil || got.Rcode != dns.RcodeNameError {
 		t.Fatalf("non-answer pcache item must not shadow ncache, got %+v", got)
@@ -1808,12 +1807,12 @@ func TestPreferPositiveDoesNotServeLKGOutsideStaleWindow(t *testing.T) {
 	empty.SetReply(req)
 	current := newItem(empty, now, time.Minute)
 	current.lastKnownGood = lastKnownGood
-	c.pcache.Add(k, iptree.NewTree().InsertNet(&zeroSubnet, current))
+	c.pcache.Add(k, newTree(current))
 
 	negative := new(dns.Msg)
 	negative.SetRcode(req, dns.RcodeNameError)
 	negative.Ns = []dns.RR{test.SOA("example.org. 300 IN SOA ns.example.org. hostmaster.example.org. 1 7200 3600 1209600 300")}
-	c.ncache.Add(k, iptree.NewTree().InsertNet(&zeroSubnet, newItem(negative, now, 5*time.Minute)))
+	c.ncache.Add(k, newTree(newItem(negative, now, 5*time.Minute)))
 
 	if got := c.getIfNotStale(now, state, noClientSubnet, "test"); got == nil || got.Rcode != dns.RcodeNameError {
 		t.Fatalf("expected current NXDOMAIN after LKG stale window, got %+v", got)

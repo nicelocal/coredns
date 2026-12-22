@@ -415,13 +415,54 @@ func (cs clientSubnet) keys(qname string, qtype, qclass uint16, do, cd bool) [2]
 	}
 }
 
+// maxSubnets limits the number of networks stored for each cache key.
+const maxSubnets = 1024
+
+// subnetTree maps networks to items. It is immutable.
+type subnetTree struct {
+	tree *iptree.Tree
+	size int // upper bound of the number of networks in tree.
+}
+
+// insert returns a tree which also contains i for each of networks. t may be nil.
+func (t *subnetTree) insert(networks []*net.IPNet, i *item, now time.Time, staleUpTo time.Duration) *subnetTree {
+	n := &subnetTree{tree: iptree.NewTree()}
+	if t != nil && t.size < maxSubnets {
+		*n = *t
+	} else if t != nil {
+		// Remove the expired items, and leave at most half of the allowed ones
+		// so that this does not run for every insertion.
+		// The loop must not be interrupted, Enumerate would leak a goroutine.
+		for pair := range t.tree.Enumerate() {
+			if n.size < maxSubnets/2 && pair.Value.(*item).ttl(now)+int(staleUpTo.Seconds()) > 0 {
+				n.tree = n.tree.InsertNet(pair.Key, pair.Value)
+				n.size++
+			}
+		}
+	}
+	for _, network := range networks {
+		n.tree = n.tree.InsertNet(network, i)
+		n.size++
+	}
+	return n
+}
+
+// remove returns a tree without the items of networks.
+func (t *subnetTree) remove(networks []*net.IPNet) *subnetTree {
+	n := *t
+	for _, network := range networks {
+		n.tree, _ = n.tree.DeleteByNet(network)
+	}
+	return &n
+}
+
 // lookup returns the item stored under k whose network is the longest match for subnet.
-func lookup(c *cache.Cache[*iptree.Tree], k uint64, subnet *net.IPNet) (*item, bool) {
+func lookup(c *cache.Cache[*subnetTree], k uint64, subnet *net.IPNet) (*item, bool) {
 	tree, ok := c.Get(k)
 	if !ok {
 		return nil, false
 	}
-	i, ok := tree.GetByNet(subnet)
+	i, ok := tree.tree.GetByNet(subnet)
 	if !ok {
 		return nil, false
 	}
@@ -430,7 +471,7 @@ func lookup(c *cache.Cache[*iptree.Tree], k uint64, subnet *net.IPNet) (*item, b
 
 // lookupUsable returns the first item stored under keys that can be served for
 // state, preferring the ones that are not stale.
-func (c *Cache) lookupUsable(items *cache.Cache[*iptree.Tree], keys [2]uint64, now time.Time, state request.Request, subnet *net.IPNet) *item {
+func (c *Cache) lookupUsable(items *cache.Cache[*subnetTree], keys [2]uint64, now time.Time, state request.Request, subnet *net.IPNet) *item {
 	var stale *item
 	for _, k := range keys {
 		if i, ok := lookup(items, k, subnet); ok && i.matches(state) {

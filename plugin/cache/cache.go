@@ -15,7 +15,6 @@ import (
 	"github.com/coredns/coredns/plugin/pkg/response"
 	"github.com/coredns/coredns/request"
 
-	"github.com/infobloxopen/go-trees/iptree"
 	"github.com/miekg/dns"
 )
 
@@ -28,12 +27,12 @@ type Cache struct {
 	zonesMetricLabel string
 	viewMetricLabel  string
 
-	ncache  *cache.Cache[*iptree.Tree]
+	ncache  *cache.Cache[*subnetTree]
 	ncap    int
 	nttl    time.Duration
 	minnttl time.Duration
 
-	pcache  *cache.Cache[*iptree.Tree]
+	pcache  *cache.Cache[*subnetTree]
 	pcap    int
 	pttl    time.Duration
 	minpttl time.Duration
@@ -79,11 +78,11 @@ func New() *Cache {
 	return &Cache{
 		Zones:      []string{"."},
 		pcap:       defaultCap,
-		pcache:     cache.New[*iptree.Tree](defaultCap),
+		pcache:     cache.New[*subnetTree](defaultCap),
 		pttl:       maxTTL,
 		minpttl:    minTTL,
 		ncap:       defaultCap,
-		ncache:     cache.New[*iptree.Tree](defaultCap),
+		ncache:     cache.New[*subnetTree](defaultCap),
 		nttl:       maxNTTL,
 		minnttl:    minNTTL,
 		failttl:    minNTTL,
@@ -693,10 +692,7 @@ func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, subnet *n
 			// zone is in exception list, do not cache
 			return
 		}
-		tree, ok := w.pcache.Get(key)
-		if !ok {
-			tree = iptree.NewTree()
-		}
+		tree, _ := w.pcache.Get(key)
 
 		i := newItem(m, w.now(), duration)
 		i.scope = scope
@@ -712,10 +708,7 @@ func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, subnet *n
 				}
 			}
 		}
-		for _, network := range networks {
-			tree = tree.InsertNet(network, i)
-		}
-		if w.pcache.Add(key, tree) {
+		if w.pcache.Add(key, tree.insert(networks, i, w.now(), w.staleUpTo)) {
 			evictions.WithLabelValues(w.server, Success, w.zonesMetricLabel, w.viewMetricLabel).Inc()
 		}
 		w.lastItem = i
@@ -731,10 +724,7 @@ func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, subnet *n
 			}
 			for _, k := range keys {
 				if denials, ok := w.ncache.Get(k); ok {
-					for _, network := range networks {
-						denials, _ = denials.DeleteByNet(network)
-					}
-					w.ncache.Add(k, denials)
+					w.ncache.Add(k, denials.remove(networks))
 				}
 			}
 		}
@@ -744,19 +734,13 @@ func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, subnet *n
 			// zone is in exception list, do not cache
 			return
 		}
-		tree, ok := w.ncache.Get(key)
-		if !ok {
-			tree = iptree.NewTree()
-		}
+		tree, _ := w.ncache.Get(key)
 		i := newItem(m, w.now(), duration)
 		i.scope = scope
 		if w.wildcardFunc != nil {
 			i.wildcard = w.wildcardFunc()
 		}
-		for _, network := range networks {
-			tree = tree.InsertNet(network, i)
-		}
-		if w.ncache.Add(key, tree) {
+		if w.ncache.Add(key, tree.insert(networks, i, w.now(), w.staleUpTo)) {
 			evictions.WithLabelValues(w.server, Denial, w.zonesMetricLabel, w.viewMetricLabel).Inc()
 		}
 		w.lastItem = i
