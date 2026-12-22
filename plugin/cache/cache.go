@@ -358,6 +358,7 @@ type ResponseWriter struct {
 	wildcardFunc func() string // function to retrieve wildcard name that synthesized the result.
 	lastResponse *dns.Msg      // last response after cache TTL and DNSSEC adjustments.
 	lastItem     *item         // cache item written by the last response, if cacheable.
+	mismatched   bool          // true if the last response was dropped because of its ECS option.
 
 	pexcept []string // positive zone exceptions
 	nexcept []string // negative zone exceptions
@@ -444,15 +445,19 @@ func (w *ResponseWriter) WriteMsg(res *dns.Msg) error {
 		return fmt.Errorf("cache: response message is nil")
 	}
 	w.lastItem = nil
+	w.mismatched = false
 
 	o := res.IsEdns0()
 	subnet := w.subnet
 	exactMatch := &zeroSubnet // class of the answer: valid for all covered queries by default.
+	scope := uint8(0)         // SCOPE PREFIX-LENGTH for the client.
 	hadEcs := false
 	if o != nil {
 		for _, s := range o.Option {
 			if ecs, ok := s.(*dns.EDNS0_SUBNET); ok {
 				hadEcs = true
+				scope = ecs.SourceScope
+				w.mismatched = true
 
 				// https://www.rfc-editor.org/rfc/rfc7871#section-7.3
 				// If FAMILY, SOURCE PREFIX-LENGTH, and SOURCE PREFIX-LENGTH bits of
@@ -466,7 +471,7 @@ func (w *ResponseWriter) WriteMsg(res *dns.Msg) error {
 					return nil
 				}
 
-				if ecs.Family != w.ecs.Family {
+				if w.ecs.Family != 0 && ecs.Family != w.ecs.Family {
 					return nil
 				}
 
@@ -495,12 +500,13 @@ func (w *ResponseWriter) WriteMsg(res *dns.Msg) error {
 				//
 				// I choose to be safe, respecting section 11 and dropping all requests with non-matching
 				// source prefix and address, regardless of the mask.
-				if ecs.SourceNetmask != w.ecs.SourceNetmask {
+				if w.ecs.SourceNetmask != 0 && ecs.SourceNetmask != w.ecs.SourceNetmask {
 					return nil
 				}
-				if !ecs.Address.Equal(w.ecs.Address) {
+				if w.ecs.SourceNetmask != 0 && !ecs.Address.Equal(w.ecs.Address) {
 					return nil
 				}
+				w.mismatched = false
 
 				// Records that are cached as /0 because of a query's SOURCE PREFIX-
 				// LENGTH of 0 MUST be distinguished from those that are cached as /0
@@ -601,6 +607,7 @@ func (w *ResponseWriter) WriteMsg(res *dns.Msg) error {
 	if w.ecs == nil || w.ecs.SourceNetmask == 0 {
 		subnet = w.subnet
 		exactMatch = w.exactMatch
+		scope = 0
 	}
 
 	res = res.Copy()
@@ -629,7 +636,7 @@ func (w *ResponseWriter) WriteMsg(res *dns.Msg) error {
 
 	if hasKey && duration > 0 {
 		if w.state.Match(res) {
-			w.set(res, key, mt, subnet, duration)
+			w.set(res, key, mt, subnet, scope, duration)
 			cacheSize.WithLabelValues(w.server, Success, w.zonesMetricLabel, w.viewMetricLabel).Set(float64(w.pcache.Len()))
 			cacheSize.WithLabelValues(w.server, Denial, w.zonesMetricLabel, w.viewMetricLabel).Set(float64(w.ncache.Len()))
 		} else {
@@ -643,6 +650,7 @@ func (w *ResponseWriter) WriteMsg(res *dns.Msg) error {
 		// But retain AD bit if requester set the AD bit in the request, per RFC6840 5.7-5.8
 		res.AuthenticatedData = false
 	}
+	w.setResponseOption(res, scope)
 	w.lastResponse = res.Copy()
 
 	if w.prefetch {
@@ -672,7 +680,7 @@ func (w *ResponseWriter) cacheServerFailure(req *dns.Msg) {
 	_ = w.WriteMsg(resp)
 }
 
-func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, subnet *net.IPNet, duration time.Duration) {
+func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, subnet *net.IPNet, scope uint8, duration time.Duration) {
 	// duration is expected > 0
 	// and key is valid
 	networks := []*net.IPNet{subnet}
@@ -691,6 +699,7 @@ func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, subnet *n
 		}
 
 		i := newItem(m, w.now(), duration)
+		i.scope = scope
 		if w.wildcardFunc != nil {
 			i.wildcard = w.wildcardFunc()
 		}
@@ -740,6 +749,7 @@ func (w *ResponseWriter) set(m *dns.Msg, key uint64, mt response.Type, subnet *n
 			tree = iptree.NewTree()
 		}
 		i := newItem(m, w.now(), duration)
+		i.scope = scope
 		if w.wildcardFunc != nil {
 			i.wildcard = w.wildcardFunc()
 		}
@@ -798,8 +808,8 @@ func (w *verifyStaleResponseWriter) WriteMsg(res *dns.Msg) error {
 	}
 	if w.preferPositive {
 		if usableAnswer(res, w.now().UTC()) {
-			w.refreshed = true
 			err := w.ResponseWriter.WriteMsg(res)
+			w.refreshed = !w.mismatched
 			w.response = w.lastResponse
 			w.item = w.lastItem
 			return err
@@ -817,8 +827,8 @@ func (w *verifyStaleResponseWriter) WriteMsg(res *dns.Msg) error {
 	if res.Rcode != dns.RcodeSuccess && res.Rcode != dns.RcodeNameError {
 		return nil
 	}
-	w.refreshed = true
 	err := w.ResponseWriter.WriteMsg(res) // stores to the cache and sends to the client
+	w.refreshed = !w.mismatched
 	w.response = w.lastResponse
 	w.item = w.lastItem
 	return err
