@@ -26,7 +26,7 @@ require (
 	github.com/infobloxopen/go-trees v0.0.0-20200715205103-96a057b8dfb9
 	github.com/miekg/dns v1.1.73
 	github.com/nicelocal/better_template v1.3.2
-	github.com/nicelocal/ecs_remap v0.1.3
+	github.com/nicelocal/ecs_remap v0.1.4
 	github.com/nicelocal/servfail v0.1.1
 	github.com/opentracing/opentracing-go v1.2.0
 	github.com/openzipkin-contrib/zipkin-go-opentracing v0.5.0
