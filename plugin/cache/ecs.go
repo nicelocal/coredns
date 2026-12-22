@@ -200,8 +200,9 @@ func (cs clientSubnet) place(res *dns.Msg) (*net.IPNet, *net.IPNet, uint8, bool)
 				//
 				// Which also implies that requests with a 0 source prefix may return a non-zero address...
 				//
-				// I choose to be safe, respecting section 11 and dropping all requests with non-matching
-				// source prefix and address, regardless of the mask.
+				// So if the source netmask is 0, source prefix and address are not compared: the
+				// response is only used for other queries with a source netmask of 0 anyway.
+				// Otherwise responses with a non-matching source prefix or address are dropped.
 				if cs.ecs.SourceNetmask != 0 && ecs.SourceNetmask != cs.ecs.SourceNetmask {
 					return nil, nil, 0, false
 				}
