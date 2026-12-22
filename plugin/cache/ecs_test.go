@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -243,4 +245,195 @@ func TestCacheECSLimit(t *testing.T) {
 	if stored > maxSubnets {
 		t.Errorf("%d networks stored, want at most %d", stored, maxSubnets)
 	}
+}
+
+func TestClientSubnetAccepts(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		query    string
+		response *dns.EDNS0_SUBNET
+		want     bool
+	}{
+		{"no option", "10.0.1.0/24", nil, true},
+		{"match", "10.0.1.0/24", ecsOption("10.0.1.0/24", 24), true},
+		{"other address", "10.0.1.0/24", ecsOption("10.0.2.0/24", 24), false},
+		{"other source", "10.0.1.0/24", ecsOption("10.0.1.0/25", 24), false},
+		{"other family", "10.0.1.0/24", ecsOption("2001:db8::/24", 24), false},
+		{"unsolicited", "", ecsOption("10.0.1.0/24", 24), false},
+		{"network chosen by the upstream", "0.0.0.0/0", ecsOption("192.0.2.0/24", 24), true},
+	} {
+		res := new(dns.Msg)
+		if tc.response != nil {
+			res.SetEdns0(4096, false)
+			res.IsEdns0().Option = []dns.EDNS0{tc.response}
+		}
+		if got := New().parseClientSubnet(ecsQuery(tc.query)).accepts(res); got != tc.want {
+			t.Errorf("%s: got %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestCacheECSRefresh checks that background refreshes use the subnet of the
+// query, and leave the entries of the other ones alone.
+func TestCacheECSRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*Cache)
+		after time.Duration
+	}{
+		{"prefetch", func(c *Cache) { c.prefetch = 1 }, 290 * time.Second},
+		{"serve_stale immediate", func(c *Cache) { c.staleUpTo = time.Hour }, 310 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := New()
+			tc.setup(c)
+			var offset atomic.Int64
+			base := time.Now()
+			c.now = func() time.Time { return base.Add(time.Duration(offset.Load())) }
+
+			var generation atomic.Int32
+			generation.Store(1)
+			queries := make(chan string, 10)
+			c.Next = plugin.HandlerFunc(func(_ context.Context, w dns.ResponseWriter, r *dns.Msg) (int, error) {
+				ecs := *subnetOption(r)
+				m := new(dns.Msg)
+				m.SetReply(r)
+				m.Answer = []dns.RR{test.A(fmt.Sprintf("example.org. 300 IN A 127.0.%d.%d", ecs.Address[2], generation.Load()))}
+				sent := ecs.String()
+				ecs.SourceScope = 24
+				m.SetEdns0(4096, false)
+				m.IsEdns0().Option = []dns.EDNS0{&ecs}
+				err := w.WriteMsg(m)
+				queries <- sent
+				return dns.RcodeSuccess, err
+			})
+			query := func(cidr, want string) {
+				t.Helper()
+				rec := dnstest.NewRecorder(&test.ResponseWriter{})
+				c.ServeDNS(context.TODO(), rec, ecsQuery(cidr))
+				if got := rec.Msg.Answer[0].(*dns.A).A.String(); got != want {
+					t.Errorf("%s: got %s, want %s", cidr, got, want)
+				}
+				if got := subnetOption(rec.Msg); got == nil || got.String() != cidr+"/24" {
+					t.Errorf("%s: got ECS option %v", cidr, got)
+				}
+			}
+			expect := func(want string) {
+				t.Helper()
+				select {
+				case got := <-queries:
+					if got != want {
+						t.Errorf("upstream got ECS option %s, want %s", got, want)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("upstream was not queried")
+				}
+			}
+
+			query("10.0.1.0/24", "127.0.1.1")
+			expect("10.0.1.0/24/0")
+			query("10.0.2.0/24", "127.0.2.1")
+			expect("10.0.2.0/24/0")
+
+			offset.Store(int64(tc.after))
+			generation.Store(2)
+			query("10.0.1.0/24", "127.0.1.1") // starts the refresh
+			expect("10.0.1.0/24/0")
+			query("10.0.1.0/24", "127.0.1.2")
+			query("10.0.2.0/24", "127.0.2.1") // was not refreshed by the other one
+			expect("10.0.2.0/24/0")
+			if len(queries) != 0 {
+				t.Errorf("unexpected upstream query %s", <-queries)
+			}
+		})
+	}
+}
+
+// With serve_stale verify the client must get its ECS option in all cases.
+func TestCacheECSVerifyStale(t *testing.T) {
+	for _, timeout := range []time.Duration{0, 5 * time.Second} {
+		for _, fail := range []bool{false, true} {
+			t.Run(fmt.Sprintf("timeout=%s,fail=%t", timeout, fail), func(t *testing.T) {
+				c, u := New(), &ecsUpstream{scope: 24}
+				c.staleUpTo, c.verifyStale, c.verifyStaleTimeout = time.Hour, true, timeout
+				now := time.Now()
+				c.now = func() time.Time { return now }
+				c.Next = u
+				c.ServeDNS(context.TODO(), dnstest.NewRecorder(&test.ResponseWriter{}), ecsQuery("10.0.1.0/24"))
+
+				now = now.Add(10 * time.Minute)
+				want := "127.0.0.2"
+				if fail {
+					want = "127.0.0.1"
+					c.Next = plugin.HandlerFunc(func(context.Context, dns.ResponseWriter, *dns.Msg) (int, error) {
+						return dns.RcodeServerFailure, errors.New("upstream timeout")
+					})
+				}
+				rec := dnstest.NewRecorder(&test.ResponseWriter{})
+				c.ServeDNS(context.TODO(), rec, ecsQuery("10.0.1.0/24"))
+				if rec.Msg == nil || len(rec.Msg.Answer) != 1 {
+					t.Fatalf("unexpected response %v", rec.Msg)
+				}
+				if got := rec.Msg.Answer[0].(*dns.A).A.String(); got != want {
+					t.Errorf("got %s, want %s", got, want)
+				}
+				if got := subnetOption(rec.Msg); got == nil || got.String() != "10.0.1.0/24/24" {
+					t.Errorf("got ECS option %v", got)
+				}
+			})
+		}
+	}
+}
+
+// A stale denial for all networks must not hide a newer answer for one of them.
+func TestCacheECSStaleDenial(t *testing.T) {
+	for _, preferPositive := range []bool{false, true} {
+		c, u := New(), &ecsUpstream{scope: 0, rcode: dns.RcodeNameError}
+		c.staleUpTo, c.verifyStale, c.preferPositive = 24*time.Hour, true, preferPositive
+		now := time.Now()
+		c.now = func() time.Time { return now }
+		c.Next = u
+		query := func(want, calls int) {
+			t.Helper()
+			rec := dnstest.NewRecorder(&test.ResponseWriter{})
+			c.ServeDNS(context.TODO(), rec, ecsQuery("10.0.1.0/24"))
+			if rec.Msg == nil || rec.Msg.Rcode != want || u.calls != calls {
+				t.Errorf("preferPositive=%t: got %v after %d calls, want %s after %d", preferPositive, rec.Msg, u.calls, dns.RcodeToString[want], calls)
+			}
+		}
+		query(dns.RcodeNameError, 1)
+		now = now.Add(time.Hour)
+		u.scope, u.rcode = 24, dns.RcodeSuccess
+		query(dns.RcodeSuccess, 2)
+		query(dns.RcodeSuccess, 2)
+	}
+}
+
+// Meant to be run with the race detector.
+func TestCacheECSConcurrent(t *testing.T) {
+	c := New()
+	c.Next = plugin.HandlerFunc(func(_ context.Context, w dns.ResponseWriter, r *dns.Msg) (int, error) {
+		ecs := *subnetOption(r)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Answer = []dns.RR{test.A(fmt.Sprintf("example.org. 300 IN A 127.0.0.%d", ecs.Address[2]))}
+		ecs.SourceScope = 24
+		m.SetEdns0(4096, false)
+		m.IsEdns0().Option = []dns.EDNS0{&ecs}
+		return dns.RcodeSuccess, w.WriteMsg(m)
+	})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for i := range 500 {
+				subnet := i % 50
+				rec := dnstest.NewRecorder(&test.ResponseWriter{})
+				c.ServeDNS(context.TODO(), rec, ecsQuery(fmt.Sprintf("10.0.%d.0/24", subnet)))
+				if got, want := rec.Msg.Answer[0].(*dns.A).A.String(), fmt.Sprintf("127.0.0.%d", subnet); got != want {
+					t.Errorf("got the answer %s of another subnet, want %s", got, want)
+				}
+			}
+		})
+	}
+	wg.Wait()
 }

@@ -365,3 +365,34 @@ func TestKeepttl(t *testing.T) {
 		}
 	}
 }
+
+func TestSetupMask(t *testing.T) {
+	for _, tc := range []struct {
+		options   string
+		shouldErr bool
+		v4, v6    uint8
+	}{
+		{"", false, 32, 128},
+		{"mask_v4 24", false, 24, 128},
+		{"mask_v6 56", false, 32, 56},
+		{"mask_v4 24\nmask_v6 56", false, 24, 56},
+		{"mask_v4 0\nmask_v6 0", false, 0, 0},
+		{"mask_v4", true, 0, 0},
+		{"mask_v4 24 25", true, 0, 0},
+		{"mask_v4 a", true, 0, 0},
+		{"mask_v4 33", true, 0, 0},
+		{"mask_v4 -1", true, 0, 0},
+		{"mask_v6", true, 0, 0},
+		{"mask_v6 129", true, 0, 0},
+		{"mask_v6 -1", true, 0, 0},
+	} {
+		c, err := cacheParse(caddy.NewTestController("dns", "cache {\n"+tc.options+"\n}"))
+		if (err != nil) != tc.shouldErr {
+			t.Errorf("%q: unexpected error %v", tc.options, err)
+			continue
+		}
+		if err == nil && (c.mask_v4_size != tc.v4 || c.mask_v6_size != tc.v6) {
+			t.Errorf("%q: got /%d and /%d, want /%d and /%d", tc.options, c.mask_v4_size, c.mask_v6_size, tc.v4, tc.v6)
+		}
+	}
+}
