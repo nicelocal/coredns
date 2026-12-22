@@ -26,6 +26,8 @@ type item struct {
 	answering          bool  // immutable result of validating that this item answers its question.
 	lastKnownGood      *item // answering item retained when a non-answer overwrites this success-cache key.
 
+	prefix  int   // prefix length of the network this item is stored for.
+	scope   uint8 // SCOPE PREFIX-LENGTH sent in responses to queries with an ECS option.
 	origTTL uint32
 	stored  time.Time
 
