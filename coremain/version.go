@@ -2,7 +2,7 @@ package coremain
 
 // Various CoreDNS constants.
 const (
-	CoreVersion = "1.12.0"
+	CoreVersion = "1.15.0"
 	CoreName    = "CoreDNS"
 	serverType  = "dns"
 )

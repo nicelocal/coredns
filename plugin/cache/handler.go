@@ -9,6 +9,7 @@ import (
 	"github.com/coredns/coredns/plugin"
 	"github.com/coredns/coredns/plugin/metadata"
 	"github.com/coredns/coredns/plugin/metrics"
+	"github.com/coredns/coredns/plugin/pkg/cache"
 	"github.com/coredns/coredns/request"
 
 	"github.com/infobloxopen/go-trees/iptree"
@@ -22,29 +23,21 @@ var zeroSubnet = net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
 // (i.e. those were the client explicitly asked via ECS to not pass our IP to upstreams)
 var privateZeroSubnet = net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
 
-// ServeDNS implements the plugin.Handler interface.
-func (c *Cache) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) (int, error) {
-	rc := r.Copy() // We potentially modify r, to prevent other plugins from seeing this (r is a pointer), copy r into rc.
-	state := request.Request{W: w, Req: rc}
-	do := state.Do()
-	cd := r.CheckingDisabled
-	ad := r.AuthenticatedData
+// clientSubnet holds the ECS (RFC 7871) state of a query.
+type clientSubnet struct {
+	subnet     *net.IPNet        // network used for cache lookups.
+	exactMatch *net.IPNet        // network of answers valid only for the same SOURCE PREFIX-LENGTH.
+	ecs        *dns.EDNS0_SUBNET // ECS option of the query, nil if there was none.
+}
 
-	zone := plugin.Zones(c.Zones).Matches(state.Name())
-	if zone == "" {
-		return plugin.NextOrFailure(c.Name(), c.Next, ctx, w, rc)
-	}
+// noClientSubnet is the state of a query without an ECS option.
+var noClientSubnet = clientSubnet{subnet: &zeroSubnet, exactMatch: &zeroSubnet}
 
-	now := c.now().UTC()
-	server := metrics.WithServer(ctx)
-
-	// On cache refresh, we will just use the DO bit from the incoming query for the refresh since we key our cache
-	// with the query DO bit. That means two separate cache items for the query DO bit true or false. In the situation
-	// in which upstream doesn't support DNSSEC, the two cache items will effectively be the same. Regardless, any
-	// DNSSEC RRs in the response are written to cache with the response.
-
+// parseClientSubnet extracts the ECS state from req, limiting the prefix length
+// of its ECS option to the maximum cacheable one.
+func (c *Cache) parseClientSubnet(req *dns.Msg) clientSubnet {
 	subnet := &zeroSubnet
-	o := r.IsEdns0()
+	o := req.IsEdns0()
 	var ecs *dns.EDNS0_SUBNET
 	var ok bool
 	exactMatch := &zeroSubnet
@@ -106,55 +99,94 @@ func (c *Cache) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) 
 		}
 	}
 
-	var srcOrig net.IP
-	ip := w.RemoteAddr()
-	if i, ok := ip.(*net.UDPAddr); ok {
-		srcOrig = i.IP
-	}
-	if i, ok := ip.(*net.TCPAddr); ok {
-		srcOrig = i.IP
+	return clientSubnet{subnet: subnet, exactMatch: exactMatch, ecs: ecs}
+}
+
+// ServeDNS implements the plugin.Handler interface.
+func (c *Cache) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) (int, error) {
+	// The cache only handles QUERY messages. In particular, an UPDATE can
+	// have the same zone name and QTYPE as a cached query, but must always
+	// reach the authoritative handler instead of being answered from cache.
+	if r.Opcode != dns.OpcodeQuery {
+		return plugin.NextOrFailure(c.Name(), c.Next, ctx, w, r)
 	}
 
-	// Normalize
-	if temp := srcOrig.To4(); temp != nil {
-		srcOrig = temp
+	rc := r.Copy() // We potentially modify r, to prevent other plugins from seeing this (r is a pointer), copy r into rc.
+	state := request.Request{W: w, Req: rc}
+	do := state.Do()
+	cd := r.CheckingDisabled
+	ad := r.AuthenticatedData
+
+	if !plugin.Zones(c.Zones).Contains(state.Name()) || plugin.Zones(c.bypass).Contains(state.Name()) {
+		return plugin.NextOrFailure(c.Name(), c.Next, ctx, w, rc)
 	}
 
-	ttl := 0
-	i := c.getIgnoreTTL(now, state, subnet, exactMatch, srcOrig, server, false)
+	now := c.now()
+	server := metrics.WithServer(ctx)
+
+	// On cache refresh, we will just use the DO bit from the incoming query for the refresh since we key our cache
+	// with the query DO bit. That means two separate cache items for the query DO bit true or false. In the situation
+	// in which upstream doesn't support DNSSEC, the two cache items will effectively be the same. Regardless, any
+	// DNSSEC RRs in the response are written to cache with the response.
+
+	cs := c.parseClientSubnet(r)
+	i := c.getIfNotStale(now, state, cs, server)
 	if i == nil {
-		crr := &ResponseWriter{ResponseWriter: w, Cache: c, state: state, server: server, do: do, ad: ad, cd: cd,
-			subnet:     subnet,
-			exactMatch: exactMatch,
-			ecs:        ecs,
-			nexcept:    c.nexcept, pexcept: c.pexcept, wildcardFunc: wildcardFunc(ctx)}
-		return c.doRefresh(ctx, state, crr)
+		refreshState := authenticatedRefreshState(state)
+		crr := &ResponseWriter{ResponseWriter: w, Cache: c, state: refreshState, server: server, do: do, ad: ad, cd: cd,
+			clientSubnet: cs, nexcept: c.nexcept, pexcept: c.pexcept, wildcardFunc: wildcardFunc(ctx)}
+		ret, err := c.doRefresh(ctx, refreshState, crr)
+		// The next plugin can fail without writing a response, e.g. forward when
+		// the upstream times out. In that case the failure never reaches
+		// ResponseWriter.WriteMsg, so it is not cached and every client retry
+		// hits the upstream again. Store a SERVFAIL bounded by the servfail TTL
+		// so identical queries are answered from the cache while it is valid.
+		// A canceled request context (e.g. a canceled DoH request) is not an
+		// upstream failure, so it must not poison the shared failure cache.
+		if err != nil && ret == dns.RcodeServerFailure && ctx.Err() == nil && crr.lastResponse == nil && c.failttl > 0 {
+			crr.cacheServerFailure(refreshState.Req)
+		}
+		return ret, err
 	}
-	ttl = i.ttl(now)
-	if ttl < 0 {
+	ttl := i.ttl(now)
+	stale := ttl <= 0
+	if stale {
 		// serve stale behavior
 		if c.verifyStale {
-			crr := &ResponseWriter{ResponseWriter: w, Cache: c, state: state, server: server, do: do, cd: cd,
-				subnet:     subnet,
-				exactMatch: exactMatch,
-				ecs:        ecs}
-			cw := newVerifyStaleResponseWriter(crr)
-			ret, err := c.doRefresh(ctx, state, cw)
-			if cw.refreshed {
-				return ret, err
+			failureRecheck := c.staleRecheck
+			nowFunc := c.now
+			trackRefresh := failureRecheck > 0 || c.verifyStaleTimeout > 0
+			if !trackRefresh || i.beginRefresh(now, failureRecheck) {
+				refreshState := authenticatedRefreshState(state)
+				crr := &ResponseWriter{ResponseWriter: w, Cache: c, state: refreshState, server: server, do: do, ad: ad, cd: cd, clientSubnet: cs}
+				if c.verifyStaleTimeout > 0 {
+					// Background verify: cache the response but do not write to the wire.
+					// On timeout, we serve the stale entry below and let the goroutine continue.
+					crr.prefetch = true
+				}
+				cw := newVerifyStaleResponseWriter(crr)
+				if c.verifyStaleTimeout == 0 {
+					ret, err := c.doRefresh(ctx, refreshState, cw)
+					if trackRefresh {
+						i.endRefresh(nowFunc(), failureRecheck, cw.refreshed)
+					}
+					if cw.refreshed {
+						return ret, err
+					}
+				} else if served, ret, err := c.verifyWithTimeout(ctx, refreshState, w, cw, r, do, ad, i, failureRecheck, nowFunc); served {
+					return ret, err
+				}
 			}
 		}
 
 		// Adjust the time to get a 0 TTL in the reply built from a stale item.
 		now = now.Add(time.Duration(ttl) * time.Second)
 		if !c.verifyStale {
-			cw := newPrefetchResponseWriter(server, state, subnet, exactMatch, ecs, c)
-			go c.doPrefetch(ctx, state, cw, i, subnet, exactMatch, srcOrig, now, server)
+			c.tryPrefetch(ctx, i, server, rc, do, cd, cs, now, true)
 		}
 		servedStale.WithLabelValues(server, c.zonesMetricLabel, c.viewMetricLabel).Inc()
 	} else if c.shouldPrefetch(i, now) {
-		cw := newPrefetchResponseWriter(server, state, subnet, exactMatch, ecs, c)
-		go c.doPrefetch(ctx, state, cw, i, subnet, exactMatch, srcOrig, now, server)
+		c.tryPrefetch(ctx, i, server, rc, do, cd, cs, now, false)
 	}
 
 	if i.wildcard != "" {
@@ -169,7 +201,13 @@ func (c *Cache) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) 
 		// one so that we always get the original TTL
 		now = i.stored
 	}
-	resp := i.toMsg(r, now, do, ad)
+	var resp *dns.Msg
+	if stale && c.staleTTL > 0 {
+		staleTTL := uint32(c.staleTTL / time.Second) // #nosec G115 -- configuration parsing bounds this to the DNS TTL range.
+		resp = i.toMsgWithTTL(r, staleTTL, do, ad)
+	} else {
+		resp = i.toMsg(r, now, do, ad)
+	}
 	w.WriteMsg(resp)
 	return dns.RcodeSuccess, nil
 }
@@ -184,67 +222,136 @@ func wildcardFunc(ctx context.Context) func() string {
 	}
 }
 
-func (c *Cache) doPrefetch(ctx context.Context, state request.Request, cw *ResponseWriter, i *item, subnet *net.IPNet, exactMatch *net.IPNet, srcOrig net.IP, now time.Time, server string) {
+// tryPrefetch dispatches a background prefetch for i if one is not already in
+// flight. The CAS on i.refreshing ensures at most one prefetch goroutine per
+// item, so prefetch load scales with distinct stale keys rather than QPS.
+func (c *Cache) tryPrefetch(ctx context.Context, i *item, server string, req *dns.Msg, do, cd bool, cs clientSubnet, now time.Time, stale bool) {
+	failureRecheck := time.Duration(0)
+	if stale {
+		failureRecheck = c.staleRecheck
+	}
+	nowFunc := c.now
+	if !i.beginRefresh(nowFunc(), failureRecheck) {
+		return
+	}
+	cw := newPrefetchResponseWriter(server, req, do, cd, cs, c)
+	go func() {
+		refreshed := c.doPrefetch(ctx, cw, i, now, stale)
+		i.endRefresh(nowFunc(), failureRecheck, refreshed)
+	}()
+}
+
+func (c *Cache) doPrefetch(ctx context.Context, cw *ResponseWriter, i *item, now time.Time, stale bool) bool {
+	// Use a fresh metadata map to avoid concurrent writes to the original request's metadata.
+	ctx = metadata.ContextWithMetadata(ctx)
 	cachePrefetches.WithLabelValues(cw.server, c.zonesMetricLabel, c.viewMetricLabel).Inc()
-	c.doRefresh(ctx, state, cw)
+	refreshed := true
+	if stale {
+		refreshWriter := newVerifyStaleResponseWriter(cw)
+		c.doRefresh(ctx, cw.state, refreshWriter)
+		refreshed = refreshWriter.refreshed
+	} else {
+		c.doRefresh(ctx, cw.state, cw)
+	}
+	if !refreshed {
+		return false
+	}
 
 	// When prefetching we loose the item i, and with it the frequency
 	// that we've gathered sofar. See we copy the frequencies info back
 	// into the new item that was stored in the cache.
-	if i1 := c.getIgnoreTTL(now, state, subnet, exactMatch, srcOrig, server, true); i1 != nil {
-		i1.Freq.Reset(now, i.Freq.Hits())
+	if i1 := c.exists(cw.state.Name(), cw.state.QType(), cw.state.QClass(), cw.do, cw.cd, cw.clientSubnet); i1 != nil {
+		i1.Reset(now, i.Hits())
 	}
+	return true
 }
 
 func (c *Cache) doRefresh(ctx context.Context, state request.Request, cw dns.ResponseWriter) (int, error) {
 	return plugin.NextOrFailure(c.Name(), c.Next, ctx, cw, state.Req)
 }
 
+// verifyWithTimeout runs the upstream verify in a background goroutine and races it
+// against verifyStaleTimeout. If the verify completes within the timeout and the
+// response is accepted by verifyStaleResponseWriter, the freshly cached entry is
+// served to the client and served is true. Otherwise served is false and the caller
+// falls through to serve stale; the goroutine continues to run and any cacheable
+// response updates the cache without writing to the detached client connection.
+func (c *Cache) verifyWithTimeout(ctx context.Context, state request.Request, w dns.ResponseWriter, cw *verifyStaleResponseWriter, r *dns.Msg, do, ad bool, i *item, failureRecheck time.Duration, now func() time.Time) (served bool, code int, err error) {
+	type result struct {
+		code int
+		err  error
+	}
+	done := make(chan result, 1)
+	refreshCtx := metadata.ContextWithMetadata(ctx)
+	for label, valueFunc := range metadata.ValueFuncs(ctx) {
+		metadata.SetValueFunc(refreshCtx, label, valueFunc)
+	}
+	go func() {
+		rc, re := c.doRefresh(refreshCtx, state, cw)
+		i.endRefresh(now(), failureRecheck, cw.refreshed)
+		done <- result{rc, re}
+	}()
+	timer := time.NewTimer(c.verifyStaleTimeout)
+	defer timer.Stop()
+	select {
+	case res := <-done:
+		if !cw.refreshed {
+			return false, 0, nil
+		}
+		if cw.response == nil {
+			return true, res.code, res.err
+		}
+		response := cw.response
+		if cw.item != nil {
+			now := c.now()
+			if c.keepttl {
+				now = cw.item.stored
+			}
+			response = cw.item.toMsg(r, now, do, ad)
+		}
+		if err := w.WriteMsg(response); err != nil {
+			return true, dns.RcodeServerFailure, err
+		}
+		return true, dns.RcodeSuccess, nil
+	case <-timer.C:
+		return false, 0, nil
+	}
+}
+
 func (c *Cache) shouldPrefetch(i *item, now time.Time) bool {
 	if c.prefetch <= 0 {
 		return false
 	}
-	i.Freq.Update(c.duration, now)
+	i.Update(c.duration, now)
 	threshold := int(math.Ceil(float64(c.percentage) / 100 * float64(i.origTTL)))
-	return i.Freq.Hits() >= c.prefetch && i.ttl(now) <= threshold
+	return i.Hits() >= c.prefetch && i.ttl(now) <= threshold
+}
+
+func authenticatedRefreshState(state request.Request) request.Request {
+	state.Req = state.Req.Copy()
+	state.Req.AuthenticatedData = true
+	return state
 }
 
 // Name implements the Handler interface.
 func (c *Cache) Name() string { return "cache" }
 
-// getIgnoreTTL unconditionally returns an item if it exists in the cache.
-func (c *Cache) getIgnoreTTL(now time.Time, state request.Request, subnet *net.IPNet, exactMatch *net.IPNet, srcOrig net.IP, server string, justCheckExists bool) *item {
+// getIfNotStale returns an item if it exists in the cache and has not expired.
+func (c *Cache) getIfNotStale(now time.Time, state request.Request, cs clientSubnet, server string) *item {
 	cacheRequests.WithLabelValues(server, c.zonesMetricLabel, c.viewMetricLabel).Inc()
 
-	k := hash(state.Name(), state.QType(), state.Do(), state.Req.CheckingDisabled, &zeroSubnet)
-
-	// ECS, answering from cache
-	//
-	// 1. If no ECS option was provided, the client's address is used.
-	//
-	if subnet == nil {
-		i := c.getIgnoreTTLInner(k, now, state, srcOrig, server, justCheckExists)
-		if i != nil {
+	k := hash(state.Name(), state.QType(), state.QClass(), state.Do(), state.Req.CheckingDisabled, &zeroSubnet)
+	if i := c.getKeyIfNotStale(k, now, state, cs.subnet.IP, server); i != nil {
+		return i
+	}
+	// RFC 7871 section 7.3.2: if no covering entry is found and SOURCE
+	// PREFIX-LENGTH is shorter than the configured maximum length allowed for
+	// the cache, repeat the cache lookup for an entry that exactly matches
+	// SOURCE PREFIX-LENGTH.
+	if cs.exactMatch != &zeroSubnet {
+		k = hash(state.Name(), state.QType(), state.QClass(), state.Do(), state.Req.CheckingDisabled, cs.exactMatch)
+		if i := c.getKeyIfNotStale(k, now, state, cs.subnet.IP, server); i != nil {
 			return i
-		}
-	} else {
-		i := c.getIgnoreTTLInner(k, now, state, subnet.IP, server, justCheckExists)
-		if i != nil {
-			return i
-		}
-		//
-		// 2.2. If no covering entry is found and SOURCE PREFIX-LENGTH is shorter than the
-		// configured maximum length allowed for the cache, repeat the cache
-		// lookup for an entry that exactly matches SOURCE PREFIX-LENGTH.
-		// These special entries, which do not cover longer prefix lengths,
-		// occur as described in the previous section.
-
-		if exactMatch != &zeroSubnet {
-			subK := hash(state.Name(), state.QType(), state.Do(), state.Req.CheckingDisabled, exactMatch)
-			i := c.getIgnoreTTLInner(subK, now, state, subnet.IP, server, justCheckExists)
-			if i != nil {
-				return i
-			}
 		}
 	}
 
@@ -252,35 +359,71 @@ func (c *Cache) getIgnoreTTL(now time.Time, state request.Request, subnet *net.I
 	return nil
 }
 
-func (c *Cache) getIgnoreTTLInner(k uint64, now time.Time, state request.Request, src net.IP, server string, justCheckExists bool) *item {
-	if i, ok := c.ncache.Get(k); ok {
-		tree := i.(*iptree.Tree)
-		if ii, ok := tree.GetByIP(src); ok {
-			itm := ii.(*item)
-			if justCheckExists {
-				return itm
-			}
-			ttl := itm.ttl(now)
-			if itm.matches(state) && (ttl > 0 || (c.staleUpTo > 0 && -ttl < int(c.staleUpTo.Seconds()))) {
-				cacheHits.WithLabelValues(server, Denial, c.zonesMetricLabel, c.viewMetricLabel).Inc()
-				return itm
-			}
-		}
+// lookup returns the item stored under k whose network is the longest match for ip.
+func lookup(c *cache.Cache[*iptree.Tree], k uint64, ip net.IP) (*item, bool) {
+	tree, ok := c.Get(k)
+	if !ok {
+		return nil, false
 	}
-	if i, ok := c.pcache.Get(k); ok {
-		tree := i.(*iptree.Tree)
-		if ii, ok := tree.GetByIP(src); ok {
-			itm := ii.(*item)
-			if justCheckExists {
-				return itm
-			}
-			ttl := itm.ttl(now)
-			if itm.matches(state) && (ttl > 0 || (c.staleUpTo > 0 && -ttl < int(c.staleUpTo.Seconds()))) {
-				cacheHits.WithLabelValues(server, Success, c.zonesMetricLabel, c.viewMetricLabel).Inc()
-				return itm
+	i, ok := tree.GetByIP(ip)
+	if !ok {
+		return nil, false
+	}
+	return i.(*item), true
+}
+
+func (c *Cache) getKeyIfNotStale(k uint64, now time.Time, state request.Request, ip net.IP, server string) *item {
+	if c.preferPositive && c.staleUpTo > 0 {
+		if i, ok := lookup(c.pcache, k, ip); ok {
+			i = i.answeringItem(state)
+			if i != nil {
+				ttl := i.ttl(now)
+				if ttl > 0 || -ttl < int(c.staleUpTo.Seconds()) {
+					cacheHits.WithLabelValues(server, Success, c.zonesMetricLabel, c.viewMetricLabel).Inc()
+					return i
+				}
 			}
 		}
 	}
 
+	if i, ok := lookup(c.ncache, k, ip); ok {
+		ttl := i.ttl(now)
+		if i.matches(state) && (ttl > 0 || (c.staleUpTo > 0 && -ttl < int(c.staleUpTo.Seconds()))) {
+			// SERVFAIL is transient; prefer a valid positive cache entry if one
+			// exists, so a cached SERVFAIL does not shadow a previously good answer.
+			if i.Rcode == dns.RcodeServerFailure {
+				if p, pok := lookup(c.pcache, k, ip); pok {
+					pttl := p.ttl(now)
+					if p.matches(state) && (pttl > 0 || (c.staleUpTo > 0 && -pttl < int(c.staleUpTo.Seconds()))) {
+						cacheHits.WithLabelValues(server, Success, c.zonesMetricLabel, c.viewMetricLabel).Inc()
+						return p
+					}
+				}
+			}
+			cacheHits.WithLabelValues(server, Denial, c.zonesMetricLabel, c.viewMetricLabel).Inc()
+			return i
+		}
+	}
+	if i, ok := lookup(c.pcache, k, ip); ok {
+		ttl := i.ttl(now)
+		if i.matches(state) && (ttl > 0 || (c.staleUpTo > 0 && -ttl < int(c.staleUpTo.Seconds()))) {
+			cacheHits.WithLabelValues(server, Success, c.zonesMetricLabel, c.viewMetricLabel).Inc()
+			return i
+		}
+	}
+	return nil
+}
+
+// exists unconditionally returns an item if it exists in the cache.
+func (c *Cache) exists(name string, qtype, qclass uint16, do, cd bool, cs clientSubnet) *item {
+	for _, network := range []*net.IPNet{&zeroSubnet, cs.exactMatch} {
+		k := hash(name, qtype, qclass, do, cd, network)
+		if i, ok := lookup(c.ncache, k, cs.subnet.IP); ok {
+			return i
+		}
+		if i, ok := lookup(c.pcache, k, cs.subnet.IP); ok {
+			return i
+		}
+	}
 	return nil
 }
