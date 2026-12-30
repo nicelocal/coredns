@@ -39,7 +39,7 @@ var registerServerType = sync.OnceValue(func() error {
 		DefaultInput: func() caddy.Input {
 			return caddy.CaddyfileInput{
 				Filepath:       "Corefile",
-				Contents:       []byte(".:" + Port + " {\nwhoami\nlog\n}\n"),
+				Contents:       []byte(".:" + Port + " {\nwhoami\nlog\nreload 2s 0s\n}\n"),
 				ServerTypeName: serverType,
 			}
 		},

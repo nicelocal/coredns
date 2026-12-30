@@ -79,6 +79,21 @@ func parse(corefile caddy.Input) ([]byte, error) {
 	return json.Marshal(serverBlocks)
 }
 
+// replaceable reports whether corefile may replace the running configuration.
+// Caddy starts its default configuration in place of a Corefile that is missing or
+// that declares no server, such as one that is being written: the running
+// configuration stays until the Corefile declares one.
+func replaceable(corefile caddy.Input) (bool, error) {
+	if def := caddy.DefaultInput(corefile.ServerType()); def != nil && bytes.Equal(corefile.Body(), def.Body()) {
+		return false, nil
+	}
+	serverBlocks, err := caddyfile.Parse(corefile.Path(), bytes.NewReader(corefile.Body()), nil)
+	if err != nil {
+		return false, err
+	}
+	return len(serverBlocks) > 0, nil
+}
+
 func hook(event caddy.EventName, info any) error {
 	if event != caddy.InstanceStartupEvent {
 		return nil
@@ -109,6 +124,14 @@ func hook(event caddy.EventName, info any) error {
 			case <-tick.C:
 				corefile, err := caddy.LoadCaddyfile(instance.Caddyfile().ServerType())
 				if err != nil {
+					continue
+				}
+				ok, err := replaceable(corefile)
+				if err != nil {
+					log.Warningf("Corefile parse failed: %s", err)
+					continue
+				}
+				if !ok {
 					continue
 				}
 				parsedCorefile, err := parse(corefile)
