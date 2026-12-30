@@ -109,3 +109,42 @@ func TestReloadStateShutdownIsIdempotent(t *testing.T) {
 		t.Fatal("expected shutdown after state shutdown")
 	}
 }
+
+// TestReplaceable ensures a Corefile replaces the running configuration only when
+// it declares a server and is not the default configuration.
+func TestReplaceable(t *testing.T) {
+	const serverType = "reload-replaceable-test"
+	def := []byte(".:53 {\nwhoami\nreload 2s 0s\n}\n")
+	caddy.RegisterServerType(serverType, caddy.ServerType{
+		Directives: func() []string { return []string{"whoami", "reload"} },
+		DefaultInput: func() caddy.Input {
+			return caddy.CaddyfileInput{Filepath: "Corefile", Contents: def, ServerTypeName: serverType}
+		},
+	})
+
+	tests := []struct {
+		name     string
+		contents string
+		want     bool
+		wantErr  bool
+	}{
+		{name: "server", contents: ".:53 {\nwhoami\n}\n", want: true},
+		{name: "empty", contents: ""},
+		{name: "blank", contents: "\n  \n\t\n"},
+		{name: "comments", contents: "# being written\n"},
+		{name: "default", contents: string(def)},
+		{name: "invalid", contents: ". { whoami\n", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			input := caddy.CaddyfileInput{Filepath: "Corefile", Contents: []byte(tc.contents), ServerTypeName: serverType}
+			got, err := replaceable(input)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("replaceable() error = %v, want error %t", err, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Errorf("replaceable() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}

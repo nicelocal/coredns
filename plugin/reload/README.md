@@ -30,6 +30,10 @@ reloads are graceful, and can be disabled by setting the jitter to `0s`.
 
 Jitter is re-calculated whenever the Corefile is reloaded.
 
+A Corefile that is missing, or that declares no server (for example an empty
+Corefile that is still being written), does not replace the running
+configuration: CoreDNS reloads once the Corefile declares a server.
+
 This plugin can only be used once per Server Block.
 
 ## Syntax

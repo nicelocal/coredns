@@ -136,7 +136,9 @@ Normal startup, Corefile errors, and query/error plugin logs use the selected fo
 
 When starting CoreDNS without any configuration, it loads the
 [*whoami*](https://coredns.io/plugins/whoami) and [*log*](https://coredns.io/plugins/log) plugins
-and starts listening on port 53 (override with `-dns.port`), it should show the following:
+and starts listening on port 53 (override with `-dns.port`). It also loads the
+[*reload*](https://coredns.io/plugins/reload) plugin, so it starts using a `Corefile` created
+in the current working directory within 2 seconds. It should show the following:
 
 ~~~ txt
 .:53
